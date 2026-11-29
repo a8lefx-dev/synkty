@@ -1,0 +1,137 @@
+name: Agent task
+description: One objective, stated before any file is touched. Use this for every change an agent prepares.
+title: "[agent] "
+labels: ["agent-ready"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **One objective per issue.** Success criteria must be executable — a command, a test name,
+        or a byte comparison. A plan comment is required before the first edit, and a human
+        `approved` on that plan is required before the branch is pushed.
+
+  - type: textarea
+    id: intent
+    attributes:
+      label: Intent
+      description: What this changes and why, in two or three sentences. Not how.
+      placeholder: "The device id format is specified but unimplemented, so nothing can be paired or verified."
+    validations:
+      required: true
+
+  - type: input
+    id: objective
+    attributes:
+      label: Objective
+      description: The single objective id this issue exists to satisfy, if it maps to one.
+      placeholder: "D1.1.3"
+    validations:
+      required: false
+
+  - type: textarea
+    id: inputs
+    attributes:
+      label: Inputs
+      description: Files, specs, decisions and data the work depends on.
+      placeholder: "docs/protocol.md §1, docs/crypto-and-log.md, crates/fald-identity/src/lib.rs"
+    validations:
+      required: true
+
+  - type: textarea
+    id: outputs
+    attributes:
+      label: Outputs
+      description: The files this issue is allowed to create or change. Nothing outside this list.
+      placeholder: "crates/fald-identity/src/lib.rs, crates/fald-identity/Cargo.toml"
+    validations:
+      required: true
+
+  - type: textarea
+    id: success
+    attributes:
+      label: Success criteria — executable
+      description: How a reviewer proves it works without reading your mind. One per line.
+      placeholder: |
+        cargo test -p fald-identity device_id_display_len passes
+        a 26-symbol payload renders as 23 display characters with 4 separators
+        a single altered symbol fails with IdError::Checksum
+    validations:
+      required: true
+
+  - type: dropdown
+    id: autonomy
+    attributes:
+      label: Autonomy level
+      description: Assigned by risk, not convenience. Nothing here is land-autonomously.
+      options:
+        - propose — plan only, touch nothing
+        - prepare — branch, commit, PR (default)
+        - land with review — approved plan, then merge after review
+    validations:
+      required: true
+
+  - type: dropdown
+    id: risk
+    attributes:
+      label: Risk
+      options:
+        - low — docs, tests, comments
+        - medium — code paths, no stored data, no wire format
+        - high — on-disk format, crypto, migration, anything hard to undo
+    validations:
+      required: true
+
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Out of scope
+      description: What this issue explicitly does not authorise. Anything here needs its own issue.
+      placeholder: |
+        Any Rust code. Any workflow change. Edits to docs/plan.md or the protocol documents.
+        Labels, milestones or settings (owner only).
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence required in the PR
+      description: What the reviewer must be able to see, not read as a summary.
+      placeholder: |
+        The form preview (screenshot or transcript of the rendered YAML)
+        Real output of the three checks, or a statement that cargo was unavailable and CI is the only run
+        Link to the approved plan comment
+    validations:
+      required: true
+
+  - type: textarea
+    id: plan
+    attributes:
+      label: Plan
+      description: Filled by the agent as the first comment, then approved by a human. Leave empty here.
+      placeholder: "Steps · files touched · checks to run · what happens when a check fails"
+    validations:
+      required: false
+
+  - type: textarea
+    id: rollback
+    attributes:
+      label: Rollback
+      description: How this is undone if it turns out wrong.
+      placeholder: "Revert the PR; no data or format migration, nothing to unwind."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Agent confirmation
+      options:
+        - label: I will post the plan comment before editing any file.
+          required: true
+        - label: I will not commit to main, force-push, or merge my own PR.
+          required: true
+        - label: I will paste the real output of the checks, not a summary of them.
+          required: true
+        - label: I will not add a dependency or change a spec without an ADR in the same PR, and I will follow docs/agent-rules.md.
+          required: true
