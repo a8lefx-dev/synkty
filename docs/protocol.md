@@ -129,11 +129,21 @@ actually read.
 Frozen at M0, before any peer code exists. Three fixed seeds produce: the device id, the
 postcard bytes of the record, and the verify result. They are generated with
 `fald identity vectors`, pasted into this section, and then asserted in
-`crates/fald-identity/tests/vectors.rs`. A spec without vectors is a wish.
+`crates/synkty-identity/src/lib.rs`. A spec without vectors is a wish.
 
-| seed | device id | record bytes (hex) | verifies |
-|------|-----------|--------------------|----------|
-| _to be frozen at M0_ | | | |
+Frozen at M0 (`crates/synkty-identity/src/lib.rs`, test `frozen_vectors`; if these change, an id
+or an encoding changed and a new id version is required):
+
+- seed: 32 zero bytes
+- public key: `3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29`
+- device id: `JKRW-2RPW-Y88P-S74P-E7BK`
+- device record (`name = "vector-device"`, `added_at = 1700000000`), postcard bytes:
+  `01013b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da290d766563746f722d64657669636580c49fd50c`
+- signature over those exact bytes:
+  `0e634a1eddeb6a8fe3d083ced3a0ce08b72f8dd98af7c0f173f4fc6816381c2a03cfa95d6e131086117e0503e1ea0ba037e4ed14f728d85f371652a07195a202`
+
+A printed id is 20 symbols (16 payload + 4 check) in 5 groups of 4 — 24 characters including the
+separators. `DEVICE_ID_DISPLAY_LEN` is 24; an earlier stub said 23, which no printed id could satisfy.
 
 ---
 

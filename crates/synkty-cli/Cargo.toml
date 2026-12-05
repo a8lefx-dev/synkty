@@ -1,6 +1,6 @@
 [package]
-name = "fald-cli"
-description = "Command line for synkty: identity, pairing, devices"
+name = "synkty-cli"
+description = "The synkty command line"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "fald"
+name = "synkty"
 path = "src/main.rs"
 
 [dependencies]
-fald-identity = { path = "../fald-identity" }
+synkty-identity = { path = "../synkty-identity" }
+postcard.workspace = true
+serde.workspace = true
