@@ -89,6 +89,23 @@ identity and stops authoring PRs as him.
 satisfied by an approval nobody accountable can give, that is a defect in the rule: report it, do not
 tick the box.
 
+## Seats
+
+Four seats, one authority. The point is that whoever is being gated never sets the threshold.
+
+- **Author** — writes the bytes, pushes a branch, opens the pull request. Never reviews, approves or
+  merges its own work.
+- **Reviewer** — another model family; reads the tree at a pinned commit and reports findings with
+  `file:line` and a reproducible command. Its work is recorded in `docs/reviews/<version>.md`.
+- **Verifier** — a third family, distinct from the author; re-runs what a pull request body claims
+  and publishes a PASS/FAIL transcript at a pinned head SHA. Holds no approval semantics: no
+  approval trailer, and a verifier comment never substitutes for the owner's merge.
+- **Approver** — the owner, alone.
+
+Trailers follow the work, not the mood: `Co-authored-by:` only where that party wrote bytes,
+`Reviewed-by:` on the commit that carries the review's fixes, `Reported-by:` where a bug was first
+reported. There is no approval trailer — approval is the merge, and history already records it.
+
 ## The plan, concretely
 
 Before the first edit, as the issue's first comment:
