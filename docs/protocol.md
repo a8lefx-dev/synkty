@@ -76,6 +76,10 @@ Signed {
   `signer` field, and the signature verifies. A valid signature by another key is not this device.
 - Refused, not clamped: unknown `version`, unknown `kind` for the expected object, unknown `suite`,
   a payload over **65,536 bytes**, and any byte trailing a complete envelope.
+- Trailing bytes **inside** the payload are refused too, with `PayloadTrailing`. Without that rule an
+  object would have more than one accepted encoding, which contradicts the whole point of a
+  canonical form — and `postcard::from_bytes` accepts them silently, so it has to be checked
+  deliberately. The malformed corpus (§F of the checklist) is where that rule is held.
 - JSON is a debugging format only, never a signing input.
 
 ### 1.4 Device record
