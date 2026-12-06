@@ -126,19 +126,46 @@ rights a future version might define. An operation is allowed only if all of the
 
 ### 1.6 Revocation
 
-Kind `0x03`. The M0 code carries a monotonic list rather than one record per target:
+Two signed objects over one sequence. Kind `0x03` is the **snapshot**: every key revoked as of a
+serial, cheap to hand a peer that has been away. Kind `0x05` is the **record**: one target, one
+serial, one signature — the delta a running peer applies in the exchange it arrives in.
 
 ```
-RevocationList {
-  serial:  u64,             // only ever grows
-  revoked: [[u8; 32]],      // public keys, strictly sorted and deduplicated
+RevocationList {                 // snapshot, kind 0x03
+  serial:  u64,                  // only ever grows
+  revoked: [[u8; 32]],           // public keys, strictly sorted and deduplicated
+}
+
+RevocationRecord {               // delta, kind 0x05
+  version:    u8 = 1,            // record format, inside the signed bytes
+  serial:     u64,               // position in the issuer's sequence; 0 is not a record
+  target:     [u8; 32],          // the revoked device's Ed25519 public key
+  revoked_at: i64,               // context only: the serial orders, never the clock
+  reason:     u8,                // 0x00 unspecified, 0x01 retired, 0x02 lost, 0x03 compromised
 }
 ```
 
-A serial that is not greater than the one already held is refused, never merged: merging would let
-a replayed list resurrect a revoked device. `target_kind`, `revoked_at` and `reason` belong to the
-per-target record sketched in an earlier draft; that shape is **not implemented** and is an open
-question, not a silent difference.
+Rules, enforced at decode and again every time the payload is handed back:
+
+- `version` must be 1, `serial` non-zero, `target` not all zero, and `reason` one of the four
+  codes. An unknown reason is refused, so adding one is a versioned change rather than a silent
+  reinterpretation of bytes some peer already signed.
+- A serial that is not greater than the one already applied is refused, never merged: merging
+  would let a replayed list resurrect a revoked device.
+- Serials are **contiguous**. A record applies only when its serial is exactly one past the
+  peer's high-water mark; a gap is refused rather than skipped, because skipping loses a target
+  silently and the peer would go on serving that device. A peer that sees a gap asks for the
+  snapshot and continues from the snapshot's serial.
+- `revoked_at` orders nothing. A record whose clock is far off is still applied in serial order,
+  so a skewed or rolled-back clock cannot reorder or replay a revocation.
+- The two shapes must agree: seeding from a snapshot and applying the equivalent record leave a
+  peer refusing the same device at the same serial. ADR 0007 records the split and its cost.
+
+> Not yet in this record, deliberately: `docs/v1-contract.md` §4.7 has a revocation carry
+> `vault_id`, `key_epoch` and an explicit `cutoff` sequence. M0 has no vault identity and no log
+> yet, so a `vault_id` field here would encode a shape nobody has decided — those three fields
+> arrive together with the vault and log formats, at `version = 2`, with their vectors and an ADR
+> that supersedes 0007. Recorded as a difference, not resolved by guesswork.
 
 ### 1.7 Pairing
 
@@ -192,6 +219,12 @@ signature over `"synkty/sig/v1" || transmitted[..len-64]`:
 **Revocation list envelope** — `RevocationList { serial = 1, revoked = [0x44 × 32] }`:
 
 `0103012201014444444444444444444444444444444444444444444444444444444444444444c6aad90404078ddf3f5cee4b885897ba6c2f500b237eac3635776a26fcfa5049940ae67dbd7cf284cf371029f71ac7861c7ce02c68577a762ca982435cb04cf5d705bd3b7b1a8581b30f`
+
+**Revocation record envelope** — `RevocationRecord { version = 1, serial = 1, target = 0x44 × 32,
+revoked_at = 1700000100, reason = retired }`. The first bytes show the layout: `01` version, `05`
+kind record, `01` suite Ed25519, `28` payload length 40, then the payload:
+
+`0105012801014444444444444444444444444444444444444444444444444444444444444444c8c59fd50c01c6aad90404078ddf3f5c25bf597ed1cd8579665f575d329b7d9f42a015a50537c6a0b70a5948ae710f736a2738204d287b50f3808a9bb28d08761391ba3899e53b0b6d2cb4b689709302`
 
 A printed id is 20 symbols (16 payload + 4 check) in 5 groups of 4 — 24 characters including the
 separators. `DEVICE_ID_DISPLAY_LEN` is 24; an earlier stub said 23, which no printed id could satisfy.

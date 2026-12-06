@@ -16,6 +16,7 @@
 
 pub mod clock;
 pub mod path;
+pub mod revocation;
 
 use std::marker::PhantomData;
 
@@ -59,6 +60,8 @@ pub const KIND_GRANT: u8 = 0x02;
 pub const KIND_REVOCATION: u8 = 0x03;
 /// Reserved for membership records; no code produces it yet.
 pub const KIND_MEMBERSHIP: u8 = 0x04;
+/// One revocation record, per target. `0x03` stays the snapshot list.
+pub const KIND_REVOCATION_RECORD: u8 = 0x05;
 
 /// Largest payload an envelope will accept. Revocation lists are the only object that
 /// grows, at 32 bytes per device: 64 KiB is 2,048 devices, far past any M0 vault, and
@@ -752,6 +755,13 @@ pub enum RecordError {
     Path(crate::path::PathError),
     OpsUnknown(u8),
     RevocationsNotCanonical,
+    Signature,
+    RevocationVersion(u8),
+    RevocationSerialZero,
+    RevocationTargetZero,
+    RevocationReason(u8),
+    RevocationStale { serial: u64, high_water: u64 },
+    RevocationGap { serial: u64, expected: u64 },
     Encode(String),
     Decode(String),
 }
@@ -787,6 +797,23 @@ impl std::fmt::Display for RecordError {
             RecordError::RevocationsNotCanonical => {
                 write!(f, "revocation list is not sorted and deduplicated")
             }
+            RecordError::Signature => write!(f, "signature does not verify against that key"),
+            RecordError::RevocationVersion(v) => {
+                write!(f, "unsupported revocation record version {v}")
+            }
+            RecordError::RevocationSerialZero => {
+                write!(f, "revocation serial 0 is the empty snapshot, not a record")
+            }
+            RecordError::RevocationTargetZero => write!(f, "revocation target is all zero"),
+            RecordError::RevocationReason(r) => write!(f, "unknown revocation reason {r:#04x}"),
+            RecordError::RevocationStale { serial, high_water } => write!(
+                f,
+                "revocation serial {serial} is not newer than {high_water}"
+            ),
+            RecordError::RevocationGap { serial, expected } => write!(
+                f,
+                "revocation serial {serial} skips {expected}: ask for the snapshot"
+            ),
             RecordError::Encode(e) => write!(f, "cannot encode: {e}"),
             RecordError::Decode(e) => write!(f, "cannot decode: {e}"),
         }
@@ -1439,6 +1466,19 @@ mod tests {
             hex(&signed_list.encode().unwrap()),
             VECTOR_REVOCATION_ENVELOPE
         );
+
+        let revoked = revocation::RevocationRecord::new(
+            1,
+            [0x44u8; 32],
+            1_700_000_100,
+            revocation::reason::RETIRED,
+        )
+        .expect("revocation record");
+        let signed_revoked = revocation::SignedRevocationRecord::sign(&key, &revoked).unwrap();
+        assert_eq!(
+            hex(&signed_revoked.encode().unwrap()),
+            VECTOR_REVOCATION_RECORD_ENVELOPE
+        );
     }
 
     // Filled by `PRINT_VECTORS=1 cargo test -- --nocapture print_vectors` once; then frozen.
@@ -1446,6 +1486,7 @@ mod tests {
     pub const VECTOR_RECORD_ENVELOPE: &str = "010101543b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da2938ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c67010d766563746f722d64657669636580c49fd50cc6aad90404078ddf3f5c660fa08cc5860eb3558f78238afc110e36e16a8443361ccae11f9716921e01172a7da970beea0815dff82ab09ac82b12ae18d3eccd1deb94f48fb13d2f486305";
     pub const VECTOR_GRANT_ENVELOPE: &str = "0102015e0c766563746f722d6167656e74111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222056e6f7465730580c49fd50c808aaad50c33333333333333333333333333333333c6aad90404078ddf3f5c50a8cd9fb9b1559e85a110ae57304bf314704f0ebf0d02518dbfd6b52a6d24d32dc7d2a72248d9e6f6f0985bb556f01c0164ac753ede182f48d7762b62e9d301";
     pub const VECTOR_REVOCATION_ENVELOPE: &str = "0103012201014444444444444444444444444444444444444444444444444444444444444444c6aad90404078ddf3f5cee4b885897ba6c2f500b237eac3635776a26fcfa5049940ae67dbd7cf284cf371029f71ac7861c7ce02c68577a762ca982435cb04cf5d705bd3b7b1a8581b30f";
+    pub const VECTOR_REVOCATION_RECORD_ENVELOPE: &str = "0105012801014444444444444444444444444444444444444444444444444444444444444444c8c59fd50c01c6aad90404078ddf3f5c25bf597ed1cd8579665f575d329b7d9f42a015a50537c6a0b70a5948ae710f736a2738204d287b50f3808a9bb28d08761391ba3899e53b0b6d2cb4b689709302";
 
     #[test]
     fn print_vectors() {
@@ -1485,6 +1526,19 @@ mod tests {
         println!(
             "VECTOR_REVOCATION_ENVELOPE {}",
             hex(&signed_list.encode().unwrap())
+        );
+
+        let revoked = revocation::RevocationRecord::new(
+            1,
+            [0x44u8; 32],
+            1_700_000_100,
+            revocation::reason::RETIRED,
+        )
+        .expect("revocation record");
+        let signed_revoked = revocation::SignedRevocationRecord::sign(&key, &revoked).unwrap();
+        println!(
+            "VECTOR_REVOCATION_RECORD_ENVELOPE {}",
+            hex(&signed_revoked.encode().unwrap())
         );
     }
 
