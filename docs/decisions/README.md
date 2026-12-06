@@ -50,3 +50,4 @@ Each with the reason it lost. This is the part that stops the same debate from r
 | [0002](0002-signed-envelope.md) | One `Signed<T>` envelope for every signed object | proposed | 2026-12-05 |
 | [0003](0003-key-epochs.md) | The record carries a separate X25519 key and an epoch | proposed | 2026-12-05 |
 | [0004](0004-canonical-paths.md) | A path that is not canonical is refused, not repaired | proposed | 2026-12-06 |
+| [0005](0005-sorted-vector-clocks.md) | A vector clock is refused, not sorted | proposed | 2026-12-06 |

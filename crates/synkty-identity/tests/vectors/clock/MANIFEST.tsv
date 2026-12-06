@@ -1,0 +1,6 @@
+# id	file	verdict	rule
+clock-sorted	clock-sorted.bin	accept	sorted by (dev, epoch), distinct pairs, one device in two epochs
+clock-unsorted	clock-unsorted.bin	refuse:Unsorted	out-of-order pair is refused, never sorted for the receiver
+clock-duplicate	clock-duplicate.bin	refuse:Duplicate	a repeated (dev, epoch) is refused, never collapsed
+clock-epoch-zero	clock-epoch-zero.bin	refuse:EpochZero	epoch 0 is reserved for "no key" (ADR 0003)
+clock-device-zero	clock-device-zero.bin	refuse:ZeroDevice	no key derives an all-zero device id
