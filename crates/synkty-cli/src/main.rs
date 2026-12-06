@@ -19,7 +19,7 @@ fn config_dir() -> PathBuf {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
             PathBuf::from(home).join(".config")
         });
-    base.join("fald")
+    base.join("synkty")
 }
 
 fn key_path() -> PathBuf {

@@ -13,14 +13,14 @@ canonical encoding, UTF-8 strings, Unix seconds for times.
 ### 1.1 Device key
 
 One Ed25519 keypair per device. Generated on first run, stored at
-`$XDG_CONFIG_HOME/fald/identity.key` with mode `0600`, never exported by any command and
+`$XDG_CONFIG_HOME/synkty/identity.key` with mode `0600`, never exported by any command and
 never logged. There is no certificate, no CA, no expiry: the identity **is** the key.
 
 ### 1.2 Device id
 
 ```
-payload = BLAKE3("fald/device-id/v1" || pubkey)[0..10]          // 80 bits
-check   = BLAKE3("fald/device-id-check/v1" || payload)[0..3]     // first 20 bits
+payload = BLAKE3("synkty/device-id/v1" || pubkey)[0..10]          // 80 bits
+check   = BLAKE3("synkty/device-id-check/v1" || payload)[0..3]     // first 20 bits
 display = base32crockford(payload) || base32crockford20(check)   // 16 + 4 symbols
 printed = 5 groups of 4 separated by '-', e.g. 7F3K-2QX9-M4TB-8ZRD-1Y6C
 ```
@@ -57,7 +57,7 @@ DeviceRecord {
 ```
 
 Self-signed with the same key. A record on its own proves possession of the key, not
-trustworthiness: trust comes only from pairing (§1.7) or an explicit `fald devices add`
+trustworthiness: trust comes only from pairing (§1.7) or an explicit `synkty devices add`
 where a human compares fingerprints.
 
 ### 1.5 Grant (an agent's rights)
@@ -128,7 +128,7 @@ actually read.
 
 Frozen at M0, before any peer code exists. Three fixed seeds produce: the device id, the
 postcard bytes of the record, and the verify result. They are generated with
-`fald identity vectors`, pasted into this section, and then asserted in
+`synkty identity vectors`, pasted into this section, and then asserted in
 `crates/synkty-identity/src/lib.rs`. A spec without vectors is a wish.
 
 Frozen at M0 (`crates/synkty-identity/src/lib.rs`, test `frozen_vectors`; if these change, an id
@@ -136,7 +136,7 @@ or an encoding changed and a new id version is required):
 
 - seed: 32 zero bytes
 - public key: `3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29`
-- device id: `JKRW-2RPW-Y88P-S74P-E7BK`
+- device id: `RTND-J104-0Y6X-YFTW-TX6K`
 - device record (`name = "vector-device"`, `added_at = 1700000000`), postcard bytes:
   `01013b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da290d766563746f722d64657669636580c49fd50c`
 - signature over those exact bytes:

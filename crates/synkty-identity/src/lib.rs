@@ -5,8 +5,8 @@
 //! loud, paste in a chat, or read over the phone.
 //!
 //! The contract is `docs/protocol.md` §1 — id format, canonical encoding, what a
-//! signature covers. The domain-separation strings still read `fald/…`: they are
-//! versioned protocol constants, and renaming them re-issues every device id.
+//! signature covers. The domain-separation strings are `synkty/…`: they are versioned
+//! protocol constants, and renaming one re-issues every device id.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,8 @@ const CHECK_SYMBOLS: usize = 4;
 
 /// Domain separators. Never change these without a new id version: they are what makes
 /// a device id mean "this key, for this protocol", not just "a hash of some bytes".
-const ID_DOMAIN: &[u8] = b"fald/device-id/v1";
-const CHECK_DOMAIN: &[u8] = b"fald/device-id-check/v1";
+const ID_DOMAIN: &[u8] = b"synkty/device-id/v1";
+const CHECK_DOMAIN: &[u8] = b"synkty/device-id-check/v1";
 
 /// Errors an id can fail with.
 #[derive(Debug, PartialEq, Eq)]
@@ -573,7 +573,7 @@ mod tests {
     }
 
     // Filled by `cargo test -- --nocapture print_vectors` once; then frozen.
-    pub const VECTOR_ID: &str = "JKRW-2RPW-Y88P-S74P-E7BK";
+    pub const VECTOR_ID: &str = "RTND-J104-0Y6X-YFTW-TX6K";
     pub const VECTOR_RECORD: &str = "01013b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da290d766563746f722d64657669636580c49fd50c";
     pub const VECTOR_SIGNATURE: &str = "0e634a1eddeb6a8fe3d083ced3a0ce08b72f8dd98af7c0f173f4fc6816381c2a03cfa95d6e131086117e0503e1ea0ba037e4ed14f728d85f371652a07195a202";
 

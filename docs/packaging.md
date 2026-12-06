@@ -29,7 +29,7 @@ Authenticode certificate is the only new spend (~$250-400/yr) and it is deferrab
   while the screen is off, plus a battery-optimisation exemption prompt. Vault access goes
   through SAF (user picks the folder), never a hard-coded path.
 - **Agents do not need an installer.** `cargo install --git` for the CLI, or a single static
-  binary; `fald service install` writes the systemd unit / launchd plist / Scheduled Task.
+  binary; `synkty service install writes the systemd unit / launchd plist / Scheduled Task.
 
 ## CI shape (GitHub Actions, public repo)
 

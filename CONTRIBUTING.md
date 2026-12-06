@@ -1,7 +1,7 @@
 # Contributing
 
 synkty is pre-alpha. The plan, the protocol spec and CI exist; the first code lands at 0.1.0 and
-crates are still named `fald-*` until that rename commit. This file is how work enters the
+crates are named `synkty-*`; the pre-rename `fald` name survives only in historical review documents. This file is how work enters the
 repository — for people and for agents. Agents are first-class contributors here, which is exactly
 why the rules are written down instead of assumed.
 
