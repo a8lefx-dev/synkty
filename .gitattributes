@@ -1,0 +1,2 @@
+# A corpus is bytes, not text. Never let a checkout convert line endings in one.
+*.bin binary

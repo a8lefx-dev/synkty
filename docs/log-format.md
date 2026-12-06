@@ -61,6 +61,21 @@ Postcard, field order fixed, no field is optional-by-absence except `grant` whic
 An unsorted or duplicated `seen` is **refused**, not sorted on the receiver's behalf: normalising
 it would silently change what the author attested to.
 
+The refusal rules are the clock's own, and they live in `crates/synkty-identity/src/clock.rs`
+(`VectorClock::validate`), not in each reader:
+
+| rule | refused as |
+|---|---|
+| at most 4,096 pairs — a peer must not choose our allocation | `TooManyEntries` |
+| strictly ascending by `(dev, epoch)` | `Unsorted` |
+| one pair per `(dev, epoch)`; a repeat is refused, never collapsed | `Duplicate` |
+| `epoch != 0` — 0 means "no key" (ADR 0003) | `EpochZero` |
+| `dev` is not all zeros — no key derives that id | `ZeroDevice` |
+
+`seq = 0` is legal: a device that has written one entry has written sequence 0. Canonical also
+means the encoding is unique, so an accepted clock re-encodes to exactly the bytes that arrived;
+the corpus test asserts that, not just the accept.
+
 ## 3. Kinds
 
 | value | kind | body differs |
@@ -167,14 +182,20 @@ Each row is a file in `crates/*/tests/vectors/log/` with the bytes and the expec
 peer implementation merges before every row exists, because a decoder tested only against itself
 tests nothing.
 
+The clock half of that corpus exists today, one level below a whole entry:
+`crates/synkty-identity/tests/vectors/clock/` holds the bytes and a `MANIFEST.tsv` of
+`id / file / verdict / rule`, and `crates/synkty-identity/tests/clock_vectors.rs` walks the manifest
+so a row added without bytes — or bytes without a verdict — fails the build. `clock-sorted` is the
+accept case; the rest must be refused by name.
+
 | id | proves | status |
 |---|---|---|
 | `log-valid-001` | a minimal valid entry at `seq = 0` | not frozen |
 | `log-sig-tamper` | one flipped byte in the body fails verification | not frozen |
 | `log-prev-tamper` | a rewritten `prev` breaks the chain at the next entry | not frozen |
 | `log-seq-gap` | a missing sequence number is a permanent error | not frozen |
-| `log-seen-unsorted` | unsorted `seen` is refused, not repaired | not frozen |
-| `log-seen-duplicate` | duplicate `(dev, epoch)` in `seen` is refused | not frozen |
+| `log-seen-unsorted` | unsorted `seen` is refused, not repaired | clock corpus `clock-unsorted`; whole-entry vector still to come |
+| `log-seen-duplicate` | duplicate `(dev, epoch)` in `seen` is refused | clock corpus `clock-duplicate`; whole-entry vector still to come |
 | `log-path-nfc` | an NFD path is refused | protocol §1.10, rule 3 |
 | `log-path-traversal` | `..` and absolute paths are refused | protocol §1.10, rules 5 and 10 |
 | `log-path-oversize` | a 256-byte component and a 4,097-byte path are refused | protocol §1.10, rules 2 and 12 |

@@ -14,6 +14,7 @@
 //! bytes *before* the signature field, so a verifier never re-encodes. The decision and
 //! its consequences are recorded in `docs/decisions/0002-signed-envelope.md`.
 
+pub mod clock;
 pub mod path;
 
 use std::marker::PhantomData;
