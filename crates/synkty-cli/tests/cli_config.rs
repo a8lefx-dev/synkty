@@ -241,7 +241,7 @@ fn a_bad_config_flag_is_refused_rather_than_guessed() {
 }
 
 #[test]
-fn help_documents_the_global_flag() {
+fn help_separates_global_flags_from_commands() {
     let base = scratch("help");
     let run = synkty(&base, &["--help"]);
     assert!(run.ok);
@@ -250,4 +250,22 @@ fn help_documents_the_global_flag() {
         "help does not mention --config:\n{}",
         run.stdout
     );
+    // A flag listed among the commands reads as a command. The two sections have to be labelled.
+    let global = run.stdout.find("Global:").expect("no Global: section");
+    let commands = run.stdout.find("Commands:").expect("no Commands: section");
+    assert!(global < commands, "Global: must come before Commands:");
+    assert!(
+        run.stdout[global..commands].contains("--config"),
+        "--config is not inside the Global: section:\n{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout[commands..].contains("synkty help"),
+        "help does not list itself:\n{}",
+        run.stdout
+    );
+    // The same text must come out of the verb, not only the flag.
+    let verb = synkty(&base, &["help"]);
+    assert!(verb.ok);
+    assert_eq!(verb.stdout, run.stdout, "`help` and `--help` disagree");
 }
