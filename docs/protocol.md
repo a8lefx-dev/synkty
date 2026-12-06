@@ -23,6 +23,14 @@ deriving it would tie the DH key to the signing key and make one rotation force 
 The epoch lives in the same file as the secret so a key and its generation cannot drift apart.
 Epoch 0 is reserved for "no key" and refused.
 
+A secret never reaches a diagnostic. Neither key has a derived `Debug` or a `Display`: the types
+print their public half and a redaction marker, and a decode error quotes a length or a reason,
+never the bytes it refused. That is a protocol rule rather than a style preference because the
+first person to debug a key-handling bug will paste whatever the type printed into an issue, and a
+redaction that depends on the author remembering is not a redaction. The signing seed leaves
+`DeviceKey` only wrapped in a type that redacts itself and zeroises on drop, so there is no plain
+`[u8; 32]` for a caller to format by accident.
+
 ### 1.2 Device id
 
 ```
