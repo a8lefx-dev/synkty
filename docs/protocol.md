@@ -35,73 +35,92 @@ printed = 5 groups of 4 separated by '-', e.g. 7F3K-2QX9-M4TB-8ZRD-1Y6C
 - The alphabet is Crockford base32 (`0-9 A-Z` without `I L O U`), chosen so nothing is
   confusable with `1`, `0`, and nothing spells a rude word.
 
-### 1.3 Canonical encoding
+### 1.3 Canonical encoding and the signed envelope
 
-- Records are postcard structs, fields in declaration order, no maps, no floats.
-- The first two fields of every signed struct are `version: u8` and `kind: u8`.
-- A signature covers the postcard bytes exactly as transmitted. Peers verify the bytes they
-  received; they never re-encode and then verify, because any encoder drift would silently
-  change what was signed.
+Every signed object travels in exactly one envelope. Payloads are postcard structs, fields in
+declaration order, no maps, no floats; the envelope is postcard too.
+
+```
+Signed {
+  version:   u8 = 1,        // envelope format version
+  kind:      u8,            // 0x01 record, 0x02 grant, 0x03 revocation, 0x04 membership (reserved)
+  suite:     u8 = 0x01,     // Ed25519 over the domain-prefixed bytes below
+  payload:   bytes,         // canonical postcard of the object; no version/kind inside
+  signer:    [u8; 10],      // the signer's device-id payload
+  signature: [u8; 64],
+}
+```
+
+- `version` and `kind` lead the transmission and appear **once**. A payload carries neither, so it
+  cannot disagree with the envelope it arrived in.
+- A signature covers `"synkty/sig/v1" || transmitted[..len-64]`. The signature is a fixed 64 bytes
+  and last, so the signed region is a truncation of what was received. Peers verify the bytes they
+  received; they never re-encode and then verify, because any encoder drift would silently change
+  what was signed. The decision is `docs/decisions/0002-signed-envelope.md`.
+- Verification requires both: `BLAKE3("synkty/device-id/v1" || signer_pubkey)[0..10]` equals the
+  `signer` field, and the signature verifies. A valid signature by another key is not this device.
+- Refused, not clamped: unknown `version`, unknown `kind` for the expected object, unknown `suite`,
+  a payload over **65,536 bytes**, and any byte trailing a complete envelope.
 - JSON is a debugging format only, never a signing input.
 
 ### 1.4 Device record
 
 ```
-DeviceRecord {
-  version: u8 = 1,
-  kind:    u8 = 0x01,
-  pubkey:  [u8; 32],
-  name:    String,        // human label, 1..=64 bytes, no control characters
+DeviceRecord {          // payload; version and kind come from the envelope
+  pubkey:   [u8; 32],
+  name:     String,     // human label, 1..=64 bytes, no control characters
   added_at: i64,
 }
 ```
 
-Self-signed with the same key. A record on its own proves possession of the key, not
+Self-signed with the same key, `kind = 0x01`. A record on its own proves possession of the key, not
 trustworthiness: trust comes only from pairing (§1.7) or an explicit `synkty devices add`
 where a human compares fingerprints.
 
 ### 1.5 Grant (an agent's rights)
 
 ```
-Grant {
-  version:      u8 = 1,
-  kind:         u8 = 0x02,
-  subject:      String,      // agent name
+Grant {                 // payload; version and kind come from the envelope
+  subject:        String,      // agent name, 1..=64 bytes
   subject_pubkey: [u8; 32],
-  vault_id:     [u8; 16],
-  path_prefix:  String,      // e.g. "inbox"
-  ops:          u8,          // read=0x01 write=0x02 append=0x04 move=0x08 delete=0x10
-  issued_at:    i64,
-  expires_at:   i64,
-  nonce:        [u8; 16],
+  vault_id:       [u8; 16],
+  path_prefix:    String,      // e.g. "inbox", at most 256 bytes, no ".." segment
+  ops:            u8,          // read=0x01 write=0x02 append=0x04 move=0x08 delete=0x10
+  issued_at:      i64,
+  expires_at:     i64,
+  nonce:          [u8; 16],
 }
 ```
 
-Signed by the **owner device key**; verified offline by any peer holding the owner's
-record. An operation is allowed only if all of the following hold:
+Kind `0x02`, signed by the **owner device key**; verified offline by any peer holding the owner's
+record. `ops` bits outside the five defined are refused at decode, so a grant cannot smuggle
+rights a future version might define. An operation is allowed only if all of the following hold:
 
-1. `now < expires_at` and `now >= issued_at - 300` (five minutes of clock skew);
+1. `now <= expires_at` and `now >= issued_at`;
 2. the requested op bit is set;
 3. the target path is inside `path_prefix`, compared **per path segment** — prefix
    `inbox` must not authorise `inbox-secret/notes.md`;
 4. the grant nonce is not in the local deny set (§1.6).
 
+> Open question, recorded not resolved: an earlier draft allowed `now >= issued_at - 300` for clock
+> skew. The M0 code refuses anything before `issued_at`. One of the two has to move; see
+> `docs/decisions/0002-signed-envelope.md`.
+
 ### 1.6 Revocation
 
+Kind `0x03`. The M0 code carries a monotonic list rather than one record per target:
+
 ```
-Revocation {
-  version:     u8 = 1,
-  kind:        u8 = 0x03,
-  target_kind: u8,      // 0x01 device, 0x02 grant
-  target:      [u8; 32],   // device pubkey hash, or grant nonce padded
-  revoked_at:  i64,
-  reason:      String,
+RevocationList {
+  serial:  u64,             // only ever grows
+  revoked: [[u8; 32]],      // public keys, strictly sorted and deduplicated
 }
 ```
 
-Signed by an owner key, gossiped to peers, and kept forever in a local deny set.
-**Revocation is monotonic**: no later record can undo it, and clock skew cannot resurrect
-a revoked device or grant.
+A serial that is not greater than the one already held is refused, never merged: merging would let
+a replayed list resurrect a revoked device. `target_kind`, `revoked_at` and `reason` belong to the
+per-target record sketched in an earlier draft; that shape is **not implemented** and is an open
+question, not a silent difference.
 
 ### 1.7 Pairing
 
@@ -126,21 +145,34 @@ actually read.
 
 ### 1.9 Test vectors
 
-Frozen at M0, before any peer code exists. Three fixed seeds produce: the device id, the
-postcard bytes of the record, and the verify result. They are generated with
-`synkty identity vectors`, pasted into this section, and then asserted in
-`crates/synkty-identity/src/lib.rs`. A spec without vectors is a wish.
+Frozen before any peer code exists. They are generated with `PRINT_VECTORS=1 cargo test
+print_vectors`, pasted into this section, and then asserted in `crates/synkty-identity/src/lib.rs`.
+A spec without vectors is a wish.
 
-Frozen at M0 (`crates/synkty-identity/src/lib.rs`, test `frozen_vectors`; if these change, an id
-or an encoding changed and a new id version is required):
+All vectors below use seed: 32 zero bytes →
+public key `3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29`,
+device id `RTND-J104-0Y6X-YFTW-TX6K`. If any of these change, an id or an encoding changed and a new
+version is required.
 
-- seed: 32 zero bytes
-- public key: `3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29`
-- device id: `RTND-J104-0Y6X-YFTW-TX6K`
-- device record (`name = "vector-device"`, `added_at = 1700000000`), postcard bytes:
-  `01013b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da290d766563746f722d64657669636580c49fd50c`
-- signature over those exact bytes:
-  `0e634a1eddeb6a8fe3d083ced3a0ce08b72f8dd98af7c0f173f4fc6816381c2a03cfa95d6e131086117e0503e1ea0ba037e4ed14f728d85f371652a07195a202`
+**Device record envelope** — `DeviceRecord { name = "vector-device", added_at = 1700000000 }`.
+The first six bytes show the layout: `01` version, `01` kind record, `01` suite Ed25519, `33` payload
+length 51, then the payload, then the 10-byte signer and the 64-byte signature:
+
+`010101333b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da290d766563746f722d64657669636580c49fd50cc6aad90404078ddf3f5cb320071ecfc209c33556ac8c6f67087982d9df8cb37e9022847b4439236ef39b521a01aa1e4e58072967ff1e598988f770d1615b2f6ec0e29da8beb679be8a07`
+
+signature over `"synkty/sig/v1" || transmitted[..len-64]`:
+
+`b320071ecfc209c33556ac8c6f67087982d9df8cb37e9022847b4439236ef39b521a01aa1e4e58072967ff1e598988f770d1615b2f6ec0e29da8beb679be8a07`
+
+**Grant envelope** — `Grant { subject = "vector-agent", subject_pubkey = 0x11 × 32, vault_id =
+0x22 × 16, path_prefix = "notes", ops = READ|APPEND, issued_at = 1700000000, expires_at =
+1700086400, nonce = 0x33 × 16 }`:
+
+`0102015e0c766563746f722d6167656e74111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222056e6f7465730580c49fd50c808aaad50c33333333333333333333333333333333c6aad90404078ddf3f5c50a8cd9fb9b1559e85a110ae57304bf314704f0ebf0d02518dbfd6b52a6d24d32dc7d2a72248d9e6f6f0985bb556f01c0164ac753ede182f48d7762b62e9d301`
+
+**Revocation list envelope** — `RevocationList { serial = 1, revoked = [0x44 × 32] }`:
+
+`0103012201014444444444444444444444444444444444444444444444444444444444444444c6aad90404078ddf3f5cee4b885897ba6c2f500b237eac3635776a26fcfa5049940ae67dbd7cf284cf371029f71ac7861c7ce02c68577a762ca982435cb04cf5d705bd3b7b1a8581b30f`
 
 A printed id is 20 symbols (16 payload + 4 check) in 5 groups of 4 — 24 characters including the
 separators. `DEVICE_ID_DISPLAY_LEN` is 24; an earlier stub said 23, which no printed id could satisfy.

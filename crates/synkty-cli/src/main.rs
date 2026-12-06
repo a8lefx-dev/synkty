@@ -9,8 +9,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use serde::{Deserialize, Serialize};
-use synkty_identity::{DeviceId, DeviceKey, DeviceRecord, Grant, RevocationList};
+use synkty_identity::{
+    DeviceId, DeviceKey, RevocationList, SignedGrant, SignedRecord, SignedRevocations,
+};
 
 fn config_dir() -> PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
@@ -67,35 +68,45 @@ fn init_key() -> Result<DeviceKey, String> {
     Ok(key)
 }
 
-#[derive(Serialize, Deserialize)]
-struct TrustEntry {
-    record: DeviceRecord,
-    /// Detached signature over `record.encode()`, as bytes: serde has no [u8; 64].
-    signature: Vec<u8>,
-}
-
-fn load_trust() -> Vec<TrustEntry> {
+/// The trust file is a list of signed device records — one envelope per device, exactly
+/// the bytes that arrived over pairing. Nothing here is re-signed on load.
+fn load_trust() -> Vec<SignedRecord> {
     fs::read(trust_path())
         .ok()
         .and_then(|b| postcard::from_bytes(&b).ok())
+        .map(|entries: Vec<Vec<u8>>| {
+            entries
+                .into_iter()
+                .filter_map(|bytes| SignedRecord::decode(&bytes).ok())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
-fn save_trust(entries: &[TrustEntry]) -> Result<(), String> {
+fn save_trust(entries: &[SignedRecord]) -> Result<(), String> {
     let dir = config_dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let bytes = postcard::to_stdvec(entries).map_err(|e| e.to_string())?;
+    let encoded: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|e| e.encode().map_err(|err| err.to_string()))
+        .collect::<Result<_, _>>()?;
+    let bytes = postcard::to_stdvec(&encoded).map_err(|e| e.to_string())?;
     fs::write(trust_path(), bytes).map_err(|e| e.to_string())
 }
 
-fn load_revocations() -> RevocationList {
+fn load_revocations(key: &DeviceKey) -> SignedRevocations {
     fs::read(revocation_path())
         .ok()
-        .and_then(|b| RevocationList::decode(&b).ok())
-        .unwrap_or_else(|| RevocationList::new(0))
+        .and_then(|b| SignedRevocations::decode(&b).ok())
+        .filter(|s| s.verify(&key.pubkey()))
+        .unwrap_or_else(|| {
+            // A fresh list, signed here, so even serial 0 arrives as a verifiable object.
+            SignedRevocations::sign(key, &RevocationList::new(0))
+                .expect("an empty revocation list always encodes")
+        })
 }
 
-fn save_revocations(list: &RevocationList) -> Result<(), String> {
+fn save_revocations(list: &SignedRevocations) -> Result<(), String> {
     let dir = config_dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let bytes = list.encode().map_err(|e| e.to_string())?;
@@ -155,19 +166,23 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         ["devices"] => {
             let trust = load_trust();
-            let revoked = load_revocations();
+            let key = load_key().ok();
+            let revoked = key.as_ref().map(load_revocations);
             if trust.is_empty() {
                 println!("no trusted devices yet");
             }
-            for entry in trust {
-                let record = &entry.record;
-                let id = record.id();
-                let mark = if revoked.is_revoked(&record.pubkey) {
-                    "revoked"
-                } else {
-                    "trusted"
+            for entry in &trust {
+                let Ok(record) = entry.payload() else {
+                    println!("{}  <unreadable record>", entry.signer().display());
+                    continue;
                 };
-                println!("{}  {:<32} {}", id.display(), record.name, mark);
+                let is_revoked = revoked
+                    .as_ref()
+                    .and_then(|r| r.payload().ok())
+                    .map(|list| list.is_revoked(&record.pubkey))
+                    .unwrap_or(false);
+                let mark = if is_revoked { "revoked" } else { "trusted" };
+                println!("{}  {:<32} {}", record.id().display(), record.name, mark);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -181,20 +196,37 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         ["devices", "revoke", id] => {
             let parsed = DeviceId::parse(id).map_err(|e| e.to_string())?;
+            let key = load_key()?;
             let mut trust = load_trust();
             let before = trust.len();
-            trust.retain(|e| e.record.id() != parsed);
-            if trust.len() == before {
-                return Err(format!(
-                    "{} is not a trusted device on this machine",
-                    parsed.display()
-                ));
-            }
+            let mut removed_pubkey: Option<[u8; 32]> = None;
+            trust.retain(|e| {
+                if e.signer() == parsed {
+                    removed_pubkey = e.payload().ok().map(|r| r.pubkey);
+                    false
+                } else {
+                    true
+                }
+            });
+            let Some(pubkey) = removed_pubkey else {
+                if trust.len() == before {
+                    return Err(format!(
+                        "{} is not a trusted device on this machine",
+                        parsed.display()
+                    ));
+                }
+                return Err(format!("{} has no readable record", parsed.display()));
+            };
             save_trust(&trust)?;
-            let mut list = load_revocations();
-            list.serial += 1;
-            // The revocation entry is the peer's public key; the record we removed carries it.
-            save_revocations(&list)?;
+            let current = load_revocations(&key);
+            let mut list = current.payload().map_err(|e| e.to_string())?;
+            // The serial moves only when the list actually grows: a repeated revoke must
+            // not let two different lists share a serial.
+            if list.revoke(pubkey) {
+                list.serial += 1;
+            }
+            let signed = SignedRevocations::sign(&key, &list).map_err(|e| e.to_string())?;
+            save_revocations(&signed)?;
             println!(
                 "revoked {} (revocation serial {})",
                 parsed.display(),
@@ -204,8 +236,22 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         ["grant", "show", path] => {
             let bytes = fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-            let grant = Grant::decode(&bytes).map_err(|e| e.to_string())?;
+            let signed = SignedGrant::decode(&bytes).map_err(|e| e.to_string())?;
+            let trust = load_trust();
+            let signer = signed.signer();
+            let trusted = trust
+                .iter()
+                .filter_map(|e| e.payload().ok())
+                .find(|r| r.id() == signer);
+            let verdict = match &trusted {
+                Some(record) if signed.verify(&record.pubkey) => "ok".to_string(),
+                Some(_) => "FAILS against the trusted record for this signer".to_string(),
+                None => "unverified: signer is not in this device's trust file".to_string(),
+            };
+            let grant = signed.payload().map_err(|e| e.to_string())?;
             println!("subject      {}", grant.subject);
+            println!("signer       {}", signer.display());
+            println!("signature    {verdict}");
             println!("vault        {}", hex(&grant.vault_id));
             println!("path prefix  {}", grant.path_prefix);
             println!("ops          {:#04x}", grant.ops);
