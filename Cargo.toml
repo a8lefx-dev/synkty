@@ -14,5 +14,6 @@ serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 blake3 = "1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+curve25519-dalek = "4"
 rand = "0.8"
 zeroize = "1"

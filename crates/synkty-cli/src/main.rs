@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use synkty_identity::{
-    DeviceId, DeviceKey, RevocationList, SignedGrant, SignedRecord, SignedRevocations,
+    DeviceId, DeviceKey, EncryptionKey, RevocationList, SignedGrant, SignedRecord,
+    SignedRevocations,
 };
 
 fn config_dir() -> PathBuf {
@@ -25,6 +26,10 @@ fn config_dir() -> PathBuf {
 
 fn key_path() -> PathBuf {
     config_dir().join("identity.key")
+}
+
+fn encryption_path() -> PathBuf {
+    config_dir().join("encryption.key")
 }
 
 fn trust_path() -> PathBuf {
@@ -45,27 +50,47 @@ fn load_key() -> Result<DeviceKey, String> {
     Ok(DeviceKey::from_seed(&seed))
 }
 
-fn init_key() -> Result<DeviceKey, String> {
-    let dir = config_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let path = key_path();
-    if path.exists() {
-        return Err(format!(
-            "refusing to overwrite an existing identity at {}",
-            path.display()
-        ));
-    }
-    let key = DeviceKey::generate();
-    let seed = key.seed();
+fn load_encryption() -> Result<EncryptionKey, String> {
+    let path = encryption_path();
+    let bytes =
+        fs::read(&path).map_err(|e| format!("no encryption key at {}: {e}", path.display()))?;
+    EncryptionKey::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Write a secret file that must not already exist, mode 0600.
+fn write_secret(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)
+        .open(path)
         .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-    file.write_all(&seed)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    Ok(key)
+    file.write_all(bytes)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn init_key() -> Result<(DeviceKey, EncryptionKey), String> {
+    let dir = config_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = key_path();
+    let enc_path = encryption_path();
+    for existing in [&path, &enc_path] {
+        if existing.exists() {
+            return Err(format!(
+                "refusing to overwrite an existing identity at {}",
+                existing.display()
+            ));
+        }
+    }
+    let key = DeviceKey::generate();
+    let seed = key.seed();
+    write_secret(&path, &seed)?;
+
+    // The encryption key starts at epoch 1. It is a separate secret from the signing key on
+    // purpose: rotating one must never rotate the other.
+    let encryption = EncryptionKey::generate(1);
+    write_secret(&enc_path, &encryption.encode())?;
+    Ok((key, encryption))
 }
 
 /// The trust file is a list of signed device records — one envelope per device, exactly
@@ -152,16 +177,26 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         ["identity", "init"] => {
-            let key = init_key()?;
+            let (key, encryption) = init_key()?;
             println!("created {}", key_path().display());
+            println!("created {}", encryption_path().display());
             println!("device id  {}", key.device_id().display());
+            println!(
+                "encryption {} (epoch {})",
+                hex(&encryption.public()),
+                encryption.epoch()
+            );
             Ok(ExitCode::SUCCESS)
         }
         ["identity", "show"] => {
             let key = load_key()?;
+            let encryption = load_encryption()?;
             println!("device id  {}", key.device_id().display());
             println!("public key {}", hex(&key.pubkey()));
+            println!("encryption {}", hex(&encryption.public()));
+            println!("key epoch  {}", encryption.epoch());
             println!("key file   {}", key_path().display());
+            println!("enc file   {}", encryption_path().display());
             Ok(ExitCode::SUCCESS)
         }
         ["devices"] => {
