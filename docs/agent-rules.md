@@ -55,6 +55,40 @@ before the checks have ever run on it has taught the repository the wrong habit.
 three PRs have merged with green checks and no review findings — then a docs-only fix is the first
 candidate for `land with review`, and `docs/decisions/` records the change.
 
+## The two lanes
+
+Two kinds of change travel two different roads. The split exists so the owner's attention goes where
+it buys something, instead of being spent on every pull request.
+
+- **Reversible → the agent lane.** Code with tests, docs, branch tidies, reverts. The gate is the
+  required `test` check on an up-to-date branch, a review artifact for the surfaces that freeze, and
+  the ordinary pull request. A `git revert` undoes any of it, which is what makes the lane safe to
+  delegate.
+- **Irreversible → the owner's lane.** The paths in `.github/CODEOWNERS`: `docs/protocol.md`, the
+  frozen vectors and their manifests, `docs/decisions/`, the licence, and `.github/` itself. These
+  need the owner's code-owner approval, nothing else counts, and an agent may neither approve nor
+  merge one.
+
+**Why the required-approval count stays at 0.** Every pull request here is authored by the owner's
+account, because the deploy key pushes as that account. GitHub never counts an author's own review,
+so a required-approval count of one or more can only ever be satisfied by an agent — and a bot
+approval *does* satisfy the rule. A gate whose only key is held by the party it checks is a rubber
+stamp wearing a gate's clothes. The mechanical part of the gate is the `test` check plus the
+up-to-date branch; the human part is the code-owner review on the irreversible paths.
+
+**Whether GitHub enforces code-owner review at a count of 0 is not settled by the documentation** —
+the API describes it as "require an approving review in pull requests that modify files that have a
+designated code owner", while the code-owners guide presents it as an option available *once*
+required reviews are enabled. It is verified empirically on this repository before `0.1.0-37` is
+ticked: a throwaway pull request that touches a code-owned path must show the merge blocked by the
+code-owner requirement. If it does not, the honest fallback is a second ruleset over those paths
+with a count of one — which only becomes satisfiable by the owner once the build agent has its own
+identity and stops authoring PRs as him.
+
+**An agent never approves a pull request** — not its own, not another agent's. If a rule can only be
+satisfied by an approval nobody accountable can give, that is a defect in the rule: report it, do not
+tick the box.
+
 ## The plan, concretely
 
 Before the first edit, as the issue's first comment:
