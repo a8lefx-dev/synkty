@@ -33,7 +33,7 @@ body:
     attributes:
       label: Inputs
       description: Files, specs, decisions and data the work depends on.
-      placeholder: "docs/protocol.md §1, docs/crypto-and-log.md, crates/fald-identity/src/lib.rs"
+      placeholder: "docs/protocol.md §1, docs/crypto-and-log.md, crates/synkty-identity/src/lib.rs"
     validations:
       required: true
 
@@ -42,7 +42,7 @@ body:
     attributes:
       label: Outputs
       description: The files this issue is allowed to create or change. Nothing outside this list.
-      placeholder: "crates/fald-identity/src/lib.rs, crates/fald-identity/Cargo.toml"
+      placeholder: "crates/synkty-identity/src/lib.rs, crates/synkty-identity/Cargo.toml"
     validations:
       required: true
 
@@ -52,7 +52,7 @@ body:
       label: Success criteria — executable
       description: How a reviewer proves it works without reading your mind. One per line.
       placeholder: |
-        cargo test -p fald-identity device_id_display_len passes
+        cargo test -p synkty-identity passes
         a 26-symbol payload renders as 23 display characters with 4 separators
         a single altered symbol fails with IdError::Checksum
     validations:

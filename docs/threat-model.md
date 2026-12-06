@@ -43,6 +43,6 @@ Scope: the M0 identity layer, plus the shapes it commits the rest of the system 
 
 ## Key compromise runbook (the promise we make instead)
 
-1. `fald devices revoke <id>` on any owner device → signed revocation.
+1. `synkty devices revoke <id>` on any owner device → signed revocation.
 2. Rotate the folder key and re-share to remaining devices.
 3. Content the compromised device already had stays compromised: say so plainly in the UI.
