@@ -91,18 +91,17 @@ or in an issue thread.
 
 ## Licence and sign-off
 
-Code is AGPL-3.0-or-later (`LICENSE`). The name and logo are not licensed. Contributions are accepted
-under the Developer Certificate of Origin: sign off each commit (`git commit -s`). There is no CLA.
-
-Open item, recorded rather than guessed: `README.md` points at a `LICENSE-docs` for the prose in this
-repository and that file does not exist yet. Until the maintainer chooses documentation terms, treat
-every file under `docs/` as covered by the same AGPL-3.0-or-later grant and do not copy it out of the
-project.
+Code is AGPL-3.0-or-later (`LICENSE`). The prose in this repository is CC BY 4.0 (`LICENSE-docs`):
+you may quote, translate and reuse the docs with attribution, which is deliberately looser than the
+code licence so that the reasoning can travel. The name and logo are not licensed. Contributions are
+accepted under the Developer Certificate of Origin: sign off each commit (`git commit -s`). There is
+no CLA.
 
 ## Why the shape is like this
 
-This project is also a worked example of running an agent inside the SDLC, and the syllabus in
-`docs/learning/gh600-syllabus.md` maps each domain of that work onto an artifact that ships here.
-The rules above are the mechanism, not the ceremony: an issue that states executable success
-criteria, a plan a human approved before the first edit, checks that gate the merge, and a record of
-what the agent got wrong. Everything else in this file exists to make those four things true.
+This project is also a worked example of running an agent inside the SDLC: the same rules that keep
+an agent from damaging a notes app are the ones that make an agent's work reviewable at all. The
+rules above are the mechanism, not the ceremony: an issue that states executable success criteria, a
+plan a human approved before the first edit, checks that gate the merge, and a record of what the
+agent got wrong — kept in `docs/decisions/` — so the next attempt does not repeat it. Everything else
+in this file exists to make those four things true.
