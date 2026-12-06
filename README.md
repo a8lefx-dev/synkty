@@ -60,13 +60,17 @@ Patch releases fix defects and never change signed bytes or persistent formats.
 crates/            synkty-identity, -proto, -store, -net, -vault, -merge,
                    -index, -attrib, -mcp, -daemon, -cli   (0.1 renames the skeleton)
 docs/
-  plan.md          authoritative plan, contract, calendar, risks, cuts
+  plan.md          phases, calendar, work breakdown, risks, cuts
+  v1-contract.md   the ten decisions 1.0 may not change incidentally
   protocol.md      wire format and identity spec
+  log-format.md    entry bytes, chain, checkpoints, acceptance rules, vectors
   crypto-and-log.md  primitives and the attribution log
   threat-model.md  adversaries and non-promises
   relay.md         relay economics and abuse model
   packaging.md     installers per platform
   review-2.md      the review that shaped the contract
+  decisions/       why a rule exists, and what reversing it would cost
+  checklists/      per-train work items, ticked only with pasted evidence
 ```
 
 ## Build

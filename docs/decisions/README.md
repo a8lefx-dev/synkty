@@ -1,0 +1,49 @@
+# Decisions
+
+One file per decision that someone could reasonably have made differently, and that a future
+reader would otherwise have to guess at. The code says what; this directory says why, and what it
+would cost to reverse.
+
+## Format
+
+`NNNN-slug.md`, numbered in the order decisions are accepted, never reused.
+
+```markdown
+# NNNN — one line, in the imperative or as a statement
+
+- **Status:** proposed | accepted | superseded by NNNN | rejected
+- **Date:** YYYY-MM-DD
+- **Supersedes:** none | NNNN
+- **Touches:** files or contracts this decision binds
+
+## Context
+What forced a decision. Facts, not preference.
+
+## Decision
+The rule, stated so that a reviewer can tell whether a change obeys it.
+
+## Consequences
+What it buys, what it costs, what it makes harder. Both columns, honestly.
+
+## Enforcement
+How the decision is actually held — a check, a protected branch, a template — and what breaks
+first if that mechanism is weakened. A decision enforced only by memory is a decision that will be
+reversed by accident.
+
+## Alternatives considered
+Each with the reason it lost. This is the part that stops the same debate from returning.
+```
+
+## Rules
+
+- An ADR is accepted by the owner, not by an agent. An agent may draft one.
+- A normative change to `docs/protocol.md`, `docs/log-format.md`, `docs/v1-contract.md` or anything
+  a later release would have to migrate **requires** an ADR in the same pull request.
+- Superseding is explicit: the old file gains `Status: superseded by NNNN` and is never deleted, so
+  a reader following an old link learns what replaced it instead of finding a 404.
+
+## Index
+
+| # | decision | status | date |
+|---|---|---|---|
+| [0001](0001-plan-before-action.md) | A plan approved before the first edit | accepted | 2026-11-29 |
