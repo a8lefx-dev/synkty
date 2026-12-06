@@ -103,7 +103,7 @@ now and cost almost nothing while the users are us.
 
 1. **Free relay for notes only, or notes + capped files?** (Recommend: both, files capped at 5 GB/mo.)
 2. **Free tier quota**: 1 GB/mo notes, 5 GB/mo files — or unlimited notes and drop the counters?
-3. **Run it on the existing RackNerd box, or a separate small relay host?** (Separate is better:
-   relay traffic must never compete with Legaci or the learn lane for the same pipe.)
+3. **Run it on the host we already pay for, or a separate small relay host?** (Separate is better:
+   relay traffic must never compete with other projects for the same pipe.)
 4. **Public relay now or after M2?** Direct-only works between two machines on the same LAN, so the
    relay can wait until M2 without blocking anything.
