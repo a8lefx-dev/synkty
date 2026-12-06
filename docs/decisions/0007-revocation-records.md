@@ -1,6 +1,6 @@
 # 0007 — A revocation is a signed record per target, beside the snapshot
 
-- **Status:** proposed
+- **Status:** accepted
 - **Date:** 2026-12-05
 - **Supersedes:** none
 - **Touches:** `docs/protocol.md` §1.6, §1.9; `crates/synkty-identity/src/revocation.rs`; `synkty devices revoke`

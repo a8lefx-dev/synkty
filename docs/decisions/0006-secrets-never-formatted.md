@@ -1,6 +1,6 @@
 # 0006 — a secret is never formatted
 
-- **Status:** proposed
+- **Status:** accepted
 - **Date:** 2026-12-06
 - **Supersedes:** none
 - **Touches:** `docs/protocol.md` §1.1, `crates/synkty-identity` (`DeviceKey`, `EncryptionKey`, `Seed`), checklist 0.1.0-13
