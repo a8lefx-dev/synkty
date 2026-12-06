@@ -14,34 +14,84 @@ use synkty_identity::{
     SignedRevocations,
 };
 
-fn config_dir() -> PathBuf {
-    let base = std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-            PathBuf::from(home).join(".config")
-        });
-    base.join("synkty")
+/// Where this run keeps its files.
+///
+/// Resolved once, at the start of [`run`], from `--config` or the environment, and then passed
+/// everywhere as a parameter. That is deliberate: a second helper that re-reads the environment
+/// is how a `--config` flag ends up honoured by half the commands and silently ignored by the
+/// rest, which is worse than not having the flag.
+struct Config {
+    dir: PathBuf,
 }
 
-fn key_path() -> PathBuf {
-    config_dir().join("identity.key")
+impl Config {
+    /// The default: `$XDG_CONFIG_HOME/synkty`, falling back to `$HOME/.config/synkty`.
+    fn from_env() -> Self {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                PathBuf::from(home).join(".config")
+            });
+        Self {
+            dir: base.join("synkty"),
+        }
+    }
+
+    /// Pull `--config <dir>` or `--config=<dir>` out of the arguments, wherever it appears.
+    ///
+    /// Global means global: it works before the subcommand (`synkty --config d identity show`) and
+    /// after it (`synkty identity show --config d`). Given twice is a typo, not an intention, so it
+    /// is refused rather than resolved last-wins.
+    fn from_args(args: &[String]) -> Result<(Self, Vec<String>), String> {
+        let mut dir: Option<PathBuf> = None;
+        let mut rest: Vec<String> = Vec::new();
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let value: Option<&str> = if arg == "--config" {
+                Some(
+                    iter.next()
+                        .ok_or_else(|| "--config needs a directory".to_string())?
+                        .as_str(),
+                )
+            } else {
+                arg.strip_prefix("--config=")
+            };
+            match value {
+                Some(v) => {
+                    if v.is_empty() {
+                        return Err("--config needs a directory".into());
+                    }
+                    if dir.is_some() {
+                        return Err("--config was given more than once".into());
+                    }
+                    dir = Some(PathBuf::from(v));
+                }
+                None => rest.push(arg.clone()),
+            }
+        }
+        Ok((dir.map_or_else(Self::from_env, |dir| Self { dir }), rest))
+    }
+
+    fn key_path(&self) -> PathBuf {
+        self.dir.join("identity.key")
+    }
+
+    fn encryption_path(&self) -> PathBuf {
+        self.dir.join("encryption.key")
+    }
+
+    fn trust_path(&self) -> PathBuf {
+        self.dir.join("devices.bin")
+    }
+
+    fn revocation_path(&self) -> PathBuf {
+        self.dir.join("revocations.bin")
+    }
 }
 
-fn encryption_path() -> PathBuf {
-    config_dir().join("encryption.key")
-}
-
-fn trust_path() -> PathBuf {
-    config_dir().join("devices.bin")
-}
-
-fn revocation_path() -> PathBuf {
-    config_dir().join("revocations.bin")
-}
-
-fn load_key() -> Result<DeviceKey, String> {
-    let path = key_path();
+fn load_key(config: &Config) -> Result<DeviceKey, String> {
+    let path = config.key_path();
     let bytes = fs::read(&path).map_err(|e| format!("no identity at {}: {e}", path.display()))?;
     let seed: [u8; 32] = bytes
         .as_slice()
@@ -50,8 +100,8 @@ fn load_key() -> Result<DeviceKey, String> {
     Ok(DeviceKey::from_seed(&seed))
 }
 
-fn load_encryption() -> Result<EncryptionKey, String> {
-    let path = encryption_path();
+fn load_encryption(config: &Config) -> Result<EncryptionKey, String> {
+    let path = config.encryption_path();
     let bytes =
         fs::read(&path).map_err(|e| format!("no encryption key at {}: {e}", path.display()))?;
     EncryptionKey::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))
@@ -69,11 +119,11 @@ fn write_secret(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-fn init_key() -> Result<(DeviceKey, EncryptionKey), String> {
-    let dir = config_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let path = key_path();
-    let enc_path = encryption_path();
+fn init_key(config: &Config) -> Result<(DeviceKey, EncryptionKey), String> {
+    let dir = &config.dir;
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = config.key_path();
+    let enc_path = config.encryption_path();
     for existing in [&path, &enc_path] {
         if existing.exists() {
             return Err(format!(
@@ -95,8 +145,8 @@ fn init_key() -> Result<(DeviceKey, EncryptionKey), String> {
 
 /// The trust file is a list of signed device records — one envelope per device, exactly
 /// the bytes that arrived over pairing. Nothing here is re-signed on load.
-fn load_trust() -> Vec<SignedRecord> {
-    fs::read(trust_path())
+fn load_trust(config: &Config) -> Vec<SignedRecord> {
+    fs::read(config.trust_path())
         .ok()
         .and_then(|b| postcard::from_bytes(&b).ok())
         .map(|entries: Vec<Vec<u8>>| {
@@ -108,19 +158,18 @@ fn load_trust() -> Vec<SignedRecord> {
         .unwrap_or_default()
 }
 
-fn save_trust(entries: &[SignedRecord]) -> Result<(), String> {
-    let dir = config_dir();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+fn save_trust(config: &Config, entries: &[SignedRecord]) -> Result<(), String> {
+    fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
     let encoded: Vec<Vec<u8>> = entries
         .iter()
         .map(|e| e.encode().map_err(|err| err.to_string()))
         .collect::<Result<_, _>>()?;
     let bytes = postcard::to_stdvec(&encoded).map_err(|e| e.to_string())?;
-    fs::write(trust_path(), bytes).map_err(|e| e.to_string())
+    fs::write(config.trust_path(), bytes).map_err(|e| e.to_string())
 }
 
-fn load_revocations(key: &DeviceKey) -> SignedRevocations {
-    fs::read(revocation_path())
+fn load_revocations(config: &Config, key: &DeviceKey) -> SignedRevocations {
+    fs::read(config.revocation_path())
         .ok()
         .and_then(|b| SignedRevocations::decode(&b).ok())
         .filter(|s| s.verify(&key.pubkey()))
@@ -131,11 +180,10 @@ fn load_revocations(key: &DeviceKey) -> SignedRevocations {
         })
 }
 
-fn save_revocations(list: &SignedRevocations) -> Result<(), String> {
-    let dir = config_dir();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+fn save_revocations(config: &Config, list: &SignedRevocations) -> Result<(), String> {
+    fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
     let bytes = list.encode().map_err(|e| e.to_string())?;
-    fs::write(revocation_path(), bytes).map_err(|e| e.to_string())
+    fs::write(config.revocation_path(), bytes).map_err(|e| e.to_string())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -145,6 +193,9 @@ fn hex(bytes: &[u8]) -> String {
 fn usage() -> String {
     [
         "synkty — local-first notes and file sync",
+        "",
+        "  --config <dir>                keep keys and trust files here instead of the default",
+        "                                (global: before or after the command)",
         "",
         "  synkty identity init          create this device's key (refuses to overwrite)",
         "  synkty identity show          print the device id and public key",
@@ -170,16 +221,17 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
-    let words: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let (config, rest) = Config::from_args(args)?;
+    let words: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
     match words.as_slice() {
         [] => {
             println!("{}", usage());
             Ok(ExitCode::SUCCESS)
         }
         ["identity", "init"] => {
-            let (key, encryption) = init_key()?;
-            println!("created {}", key_path().display());
-            println!("created {}", encryption_path().display());
+            let (key, encryption) = init_key(&config)?;
+            println!("created {}", config.key_path().display());
+            println!("created {}", config.encryption_path().display());
             println!("device id  {}", key.device_id().display());
             println!(
                 "encryption {} (epoch {})",
@@ -189,20 +241,20 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         ["identity", "show"] => {
-            let key = load_key()?;
-            let encryption = load_encryption()?;
+            let key = load_key(&config)?;
+            let encryption = load_encryption(&config)?;
             println!("device id  {}", key.device_id().display());
             println!("public key {}", hex(&key.pubkey()));
             println!("encryption {}", hex(&encryption.public()));
             println!("key epoch  {}", encryption.epoch());
-            println!("key file   {}", key_path().display());
-            println!("enc file   {}", encryption_path().display());
+            println!("key file   {}", config.key_path().display());
+            println!("enc file   {}", config.encryption_path().display());
             Ok(ExitCode::SUCCESS)
         }
         ["devices"] => {
-            let trust = load_trust();
-            let key = load_key().ok();
-            let revoked = key.as_ref().map(load_revocations);
+            let trust = load_trust(&config);
+            let key = load_key(&config).ok();
+            let revoked = key.as_ref().map(|k| load_revocations(&config, k));
             if trust.is_empty() {
                 println!("no trusted devices yet");
             }
@@ -231,8 +283,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         ["devices", "revoke", id] => {
             let parsed = DeviceId::parse(id).map_err(|e| e.to_string())?;
-            let key = load_key()?;
-            let mut trust = load_trust();
+            let key = load_key(&config)?;
+            let mut trust = load_trust(&config);
             let before = trust.len();
             let mut removed_pubkey: Option<[u8; 32]> = None;
             trust.retain(|e| {
@@ -252,8 +304,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 }
                 return Err(format!("{} has no readable record", parsed.display()));
             };
-            save_trust(&trust)?;
-            let current = load_revocations(&key);
+            save_trust(&config, &trust)?;
+            let current = load_revocations(&config, &key);
             let mut list = current.payload().map_err(|e| e.to_string())?;
             // The serial moves only when the list actually grows: a repeated revoke must
             // not let two different lists share a serial.
@@ -261,7 +313,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 list.serial += 1;
             }
             let signed = SignedRevocations::sign(&key, &list).map_err(|e| e.to_string())?;
-            save_revocations(&signed)?;
+            save_revocations(&config, &signed)?;
             println!(
                 "revoked {} (revocation serial {})",
                 parsed.display(),
@@ -272,7 +324,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         ["grant", "show", path] => {
             let bytes = fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
             let signed = SignedGrant::decode(&bytes).map_err(|e| e.to_string())?;
-            let trust = load_trust();
+            let trust = load_trust(&config);
             let signer = signed.signer();
             let trusted = trust
                 .iter()
