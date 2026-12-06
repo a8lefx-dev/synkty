@@ -47,3 +47,4 @@ Each with the reason it lost. This is the part that stops the same debate from r
 | # | decision | status | date |
 |---|---|---|---|
 | [0001](0001-plan-before-action.md) | A plan approved before the first edit | accepted | 2026-11-29 |
+| [0002](0002-signed-envelope.md) | One `Signed<T>` envelope for every signed object | proposed | 2026-12-05 |

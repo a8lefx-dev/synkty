@@ -7,8 +7,17 @@
 //! The contract is `docs/protocol.md` §1 — id format, canonical encoding, what a
 //! signature covers. The domain-separation strings are `synkty/…`: they are versioned
 //! protocol constants, and renaming one re-issues every device id.
+//!
+//! Every signed object travels as one envelope, [`Signed<P>`]:
+//! `version ‖ kind ‖ suite ‖ payload ‖ signer ‖ signature`. The payload is the canonical
+//! postcard bytes of the object; the signature covers a domain string and the transmitted
+//! bytes *before* the signature field, so a verifier never re-encodes. The decision and
+//! its consequences are recorded in `docs/decisions/0002-signed-envelope.md`.
+
+use std::marker::PhantomData;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -27,6 +36,34 @@ const CHECK_SYMBOLS: usize = 4;
 /// a device id mean "this key, for this protocol", not just "a hash of some bytes".
 const ID_DOMAIN: &[u8] = b"synkty/device-id/v1";
 const CHECK_DOMAIN: &[u8] = b"synkty/device-id-check/v1";
+
+/// What the signature actually covers. A separate domain string, not a hash of the
+/// payload: Ed25519 already hashes, and a prehash would only add a second thing to get
+/// wrong. `docs/log-format.md` OPEN-2 asked this question; ADR 0002 answers it.
+const SIG_DOMAIN: &[u8] = b"synkty/sig/v1";
+
+/// Envelope format version. A new envelope layout is a new version here, not a silent
+/// reinterpretation of the same bytes.
+pub const ENVELOPE_VERSION: u8 = 1;
+
+/// Signature suites. One today; the field exists so a second one is additive.
+pub const SUITE_ED25519: u8 = 0x01;
+
+/// Object kinds, carried once — in the envelope — never repeated inside a payload.
+pub const KIND_DEVICE_RECORD: u8 = 0x01;
+pub const KIND_GRANT: u8 = 0x02;
+pub const KIND_REVOCATION: u8 = 0x03;
+/// Reserved for membership records; no code produces it yet.
+pub const KIND_MEMBERSHIP: u8 = 0x04;
+
+/// Largest payload an envelope will accept. Revocation lists are the only object that
+/// grows, at 32 bytes per device: 64 KiB is 2,048 devices, far past any M0 vault, and
+/// still far under the 1 MiB frame cap in `docs/protocol.md` §1.8.
+pub const MAX_PAYLOAD_BYTES: usize = 65_536;
+
+/// An Ed25519 signature is a fixed 64 bytes; fixed size is what makes the transmitted
+/// bytes a prefix of the signed bytes.
+const SIG_LEN: usize = 64;
 
 /// Errors an id can fail with.
 #[derive(Debug, PartialEq, Eq)]
@@ -84,6 +121,20 @@ impl DeviceId {
         check.copy_from_slice(&digest.as_bytes()[..3]);
 
         // The check group is 20 bits, so the top 4 bits of the third byte are not used.
+        check[2] &= 0x0F;
+        Self { payload, check }
+    }
+
+    /// Rebuild an id from its 10 transmitted bytes, recomputing the check group. Used
+    /// when reading the signer field of an envelope: the bytes on the wire are the
+    /// payload, and the check group is derived, never trusted from input.
+    pub fn from_payload(payload: [u8; 10]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(CHECK_DOMAIN);
+        hasher.update(&payload);
+        let digest = hasher.finalize();
+        let mut check = [0u8; 3];
+        check.copy_from_slice(&digest.as_bytes()[..3]);
         check[2] &= 0x0F;
         Self { payload, check }
     }
@@ -252,48 +303,255 @@ pub fn verify(pubkey: &[u8; 32], bytes: &[u8], signature: &[u8; 64]) -> bool {
     vk.verify_strict(bytes, &sig).is_ok()
 }
 
+/// An object that can be signed. `KIND` is the envelope's declaration of what the payload
+/// is, so a payload can never claim a kind that disagrees with its envelope.
+pub trait Payload: Serialize + DeserializeOwned + Sized {
+    const KIND: u8;
+
+    /// Structural checks that do not need a key: name rules, canonical ordering, field
+    /// ranges. `decode` runs this before handing the payload back.
+    fn validate(&self) -> Result<(), RecordError> {
+        Ok(())
+    }
+}
+
+/// A 64-byte signature, encoded as 64 raw bytes. serde's built-in array support stops at
+/// 32 elements, and a length-prefixed `Vec<u8>` would put a byte *before* the signature
+/// instead of leaving it flush at the end — which is what lets the signed region be a
+/// plain truncation of the transmitted bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sig64([u8; SIG_LEN]);
+
+impl Serialize for Sig64 {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut t = s.serialize_tuple(SIG_LEN)?;
+        for b in self.0.iter() {
+            t.serialize_element(b)?;
+        }
+        t.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Sig64 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct SigVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SigVisitor {
+            type Value = Sig64;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{SIG_LEN} signature bytes")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Sig64, A::Error> {
+                let mut out = [0u8; SIG_LEN];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element::<u8>()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+                }
+                if seq.next_element::<u8>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(SIG_LEN + 1, &self));
+                }
+                Ok(Sig64(out))
+            }
+        }
+
+        d.deserialize_tuple(SIG_LEN, SigVisitor)
+    }
+}
+
+/// The wire layout, exactly as it is encoded. Kept separate from [`Signed`] so encoding
+/// and decoding never depend on the payload type's own serde shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RawEnvelope {
+    version: u8,
+    kind: u8,
+    suite: u8,
+    payload: Vec<u8>,
+    signer: [u8; 10],
+    signature: Sig64,
+}
+
+/// One signed object: the only shape any signed thing travels in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signed<P: Payload> {
+    raw: RawEnvelope,
+    _payload: PhantomData<P>,
+}
+
+impl<P: Payload> Signed<P> {
+    /// Encode `payload` canonically, then sign the domain string and the envelope bytes
+    /// that precede the signature field.
+    pub fn sign(key: &DeviceKey, payload: &P) -> Result<Self, RecordError> {
+        payload.validate()?;
+        let bytes = postcard::to_stdvec(payload).map_err(encode_err)?;
+        if bytes.len() > MAX_PAYLOAD_BYTES {
+            return Err(RecordError::PayloadTooLarge(bytes.len()));
+        }
+        let signer = *key.device_id().payload();
+        let mut raw = RawEnvelope {
+            version: ENVELOPE_VERSION,
+            kind: P::KIND,
+            suite: SUITE_ED25519,
+            payload: bytes,
+            signer,
+            signature: Sig64([0u8; SIG_LEN]),
+        };
+        let unsigned = raw.encode_prefix()?;
+        raw.signature = Sig64(key.sign(&signed_bytes(&unsigned)));
+        Ok(Self {
+            raw,
+            _payload: PhantomData,
+        })
+    }
+
+    /// The transmitted bytes. The signed region is this minus the trailing signature.
+    pub fn encode(&self) -> Result<Vec<u8>, RecordError> {
+        self.raw.encode()
+    }
+
+    /// Parse an envelope and check everything that does not need a public key: envelope
+    /// version, declared kind, suite, payload size, trailing bytes, payload shape.
+    /// A signature is *not* checked here — that needs the signer's key.
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        let (raw, rest) = postcard::take_from_bytes::<RawEnvelope>(bytes).map_err(decode_err)?;
+        if !rest.is_empty() {
+            return Err(RecordError::TrailingBytes(rest.len()));
+        }
+        if raw.version != ENVELOPE_VERSION {
+            return Err(RecordError::EnvelopeVersion(raw.version));
+        }
+        if raw.kind != P::KIND {
+            return Err(RecordError::KindMismatch {
+                expected: P::KIND,
+                got: raw.kind,
+            });
+        }
+        if raw.suite != SUITE_ED25519 {
+            return Err(RecordError::Suite(raw.suite));
+        }
+        if raw.payload.len() > MAX_PAYLOAD_BYTES {
+            return Err(RecordError::PayloadTooLarge(raw.payload.len()));
+        }
+        let signed = Self {
+            raw,
+            _payload: PhantomData,
+        };
+        // Shape checks on the payload itself, so a caller never holds an invalid object.
+        signed.payload()?;
+        Ok(signed)
+    }
+
+    /// True when the signature verifies against `signer_pubkey` **and** that key really
+    /// hashes to the signer id in the envelope. The second half is what stops a valid
+    /// signature by some other key from being relabelled as this device.
+    pub fn verify(&self, signer_pubkey: &[u8; 32]) -> bool {
+        if DeviceId::for_key(signer_pubkey).payload() != &self.raw.signer {
+            return false;
+        }
+        let Ok(prefix) = self.raw.encode_prefix() else {
+            return false;
+        };
+        verify(signer_pubkey, &signed_bytes(&prefix), &self.raw.signature.0)
+    }
+
+    /// The decoded payload. Cheap enough to call repeatedly; every call re-checks shape
+    /// so a tampered payload cannot slip through as a valid object.
+    pub fn payload(&self) -> Result<P, RecordError> {
+        let p: P = postcard::from_bytes(&self.raw.payload).map_err(decode_err)?;
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// Who claims to have signed it. Trust in that claim comes from [`Signed::verify`]
+    /// against a key you already decided to trust.
+    pub fn signer(&self) -> DeviceId {
+        DeviceId::from_payload(self.raw.signer)
+    }
+
+    pub fn kind(&self) -> u8 {
+        self.raw.kind
+    }
+
+    pub fn suite(&self) -> u8 {
+        self.raw.suite
+    }
+
+    /// The 64 signature bytes, for storage or for a caller that verifies elsewhere.
+    pub fn signature(&self) -> &[u8; 64] {
+        &self.raw.signature.0
+    }
+}
+
+impl RawEnvelope {
+    fn encode(&self) -> Result<Vec<u8>, RecordError> {
+        postcard::to_stdvec(self).map_err(encode_err)
+    }
+
+    /// The transmitted bytes without the signature: what the signature covers, once the
+    /// domain string is prefixed. Fixed-size signature means this is a plain truncation,
+    /// never a second encoding of the same fields.
+    fn encode_prefix(&self) -> Result<Vec<u8>, RecordError> {
+        let mut bytes = self.encode()?;
+        let keep = bytes.len().checked_sub(SIG_LEN).ok_or(RecordError::Encode(
+            "envelope shorter than its signature".into(),
+        ))?;
+        bytes.truncate(keep);
+        Ok(bytes)
+    }
+}
+
+/// domain ‖ envelope prefix. The domain stops a signature made for one protocol context
+/// from being replayed in another.
+fn signed_bytes(prefix: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SIG_DOMAIN.len() + prefix.len());
+    out.extend_from_slice(SIG_DOMAIN);
+    out.extend_from_slice(prefix);
+    out
+}
+
+fn encode_err(e: postcard::Error) -> RecordError {
+    RecordError::Encode(e.to_string())
+}
+
+fn decode_err(e: postcard::Error) -> RecordError {
+    RecordError::Decode(e.to_string())
+}
+
 /// A self-signed statement of "this key is this device, with this name".
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceRecord {
-    pub version: u8,
-    pub kind: u8,
     pub pubkey: [u8; 32],
     pub name: String,
     pub added_at: i64,
 }
 
-/// Version 1 of the device-record kind.
-pub const RECORD_KIND_DEVICE: u8 = 0x01;
-
 impl DeviceRecord {
     pub fn new(pubkey: [u8; 32], name: &str, added_at: i64) -> Result<Self, RecordError> {
-        validate_name(name)?;
-        Ok(Self {
-            version: 1,
-            kind: RECORD_KIND_DEVICE,
+        let rec = Self {
             pubkey,
             name: name.to_string(),
             added_at,
-        })
-    }
-
-    /// Canonical postcard bytes — what a signature covers.
-    pub fn encode(&self) -> Result<Vec<u8>, RecordError> {
-        postcard::to_stdvec(self).map_err(|e| RecordError::Encode(e.to_string()))
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
-        let rec: Self =
-            postcard::from_bytes(bytes).map_err(|e| RecordError::Decode(e.to_string()))?;
-        if rec.version != 1 || rec.kind != RECORD_KIND_DEVICE {
-            return Err(RecordError::WrongKind);
-        }
-        validate_name(&rec.name)?;
+        };
+        rec.validate()?;
         Ok(rec)
     }
 
     pub fn id(&self) -> DeviceId {
         DeviceId::for_key(&self.pubkey)
+    }
+}
+
+impl Payload for DeviceRecord {
+    const KIND: u8 = KIND_DEVICE_RECORD;
+
+    fn validate(&self) -> Result<(), RecordError> {
+        validate_name(&self.name)
     }
 }
 
@@ -313,6 +571,14 @@ pub enum RecordError {
     NameLength(usize),
     NameControl,
     WrongKind,
+    EnvelopeVersion(u8),
+    KindMismatch { expected: u8, got: u8 },
+    Suite(u8),
+    PayloadTooLarge(usize),
+    TrailingBytes(usize),
+    PathTraversal,
+    OpsUnknown(u8),
+    RevocationsNotCanonical,
     Encode(String),
     Decode(String),
 }
@@ -323,8 +589,22 @@ impl std::fmt::Display for RecordError {
             RecordError::NameLength(n) => write!(f, "device name must be 1..=64 bytes, got {n}"),
             RecordError::NameControl => write!(f, "device name contains a control character"),
             RecordError::WrongKind => write!(f, "not a version-1 device record"),
-            RecordError::Encode(e) => write!(f, "cannot encode record: {e}"),
-            RecordError::Decode(e) => write!(f, "cannot decode record: {e}"),
+            RecordError::EnvelopeVersion(v) => write!(f, "unsupported envelope version {v}"),
+            RecordError::KindMismatch { expected, got } => {
+                write!(f, "envelope kind {got:#04x} is not {expected:#04x}")
+            }
+            RecordError::Suite(s) => write!(f, "unsupported signature suite {s:#04x}"),
+            RecordError::PayloadTooLarge(n) => {
+                write!(f, "payload is {n} bytes, limit is {MAX_PAYLOAD_BYTES}")
+            }
+            RecordError::TrailingBytes(n) => write!(f, "{n} bytes follow a complete envelope"),
+            RecordError::PathTraversal => write!(f, "path prefix contains a `..` segment"),
+            RecordError::OpsUnknown(b) => write!(f, "unknown op bits {b:#04x}"),
+            RecordError::RevocationsNotCanonical => {
+                write!(f, "revocation list is not sorted and deduplicated")
+            }
+            RecordError::Encode(e) => write!(f, "cannot encode: {e}"),
+            RecordError::Decode(e) => write!(f, "cannot decode: {e}"),
         }
     }
 }
@@ -344,8 +624,6 @@ pub mod ops {
 /// An agent's rights inside one vault: path-segment scoped, time-boxed, owner-signed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Grant {
-    pub version: u8,
-    pub kind: u8,
     pub subject: String,
     pub subject_pubkey: [u8; 32],
     pub vault_id: [u8; 16],
@@ -356,22 +634,7 @@ pub struct Grant {
     pub nonce: [u8; 16],
 }
 
-pub const GRANT_KIND: u8 = 0x02;
-
 impl Grant {
-    pub fn encode(&self) -> Result<Vec<u8>, RecordError> {
-        postcard::to_stdvec(self).map_err(|e| RecordError::Encode(e.to_string()))
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
-        let g: Self =
-            postcard::from_bytes(bytes).map_err(|e| RecordError::Decode(e.to_string()))?;
-        if g.version != 1 || g.kind != GRANT_KIND {
-            return Err(RecordError::WrongKind);
-        }
-        Ok(g)
-    }
-
     /// Does this grant allow `op` on `path` at time `now`?
     ///
     /// Scoping is by **path segment**, not string prefix: a grant for `inbox` covers
@@ -392,39 +655,41 @@ impl Grant {
     }
 }
 
+impl Payload for Grant {
+    const KIND: u8 = KIND_GRANT;
+
+    fn validate(&self) -> Result<(), RecordError> {
+        if self.ops & !ops::ALL != 0 {
+            return Err(RecordError::OpsUnknown(self.ops));
+        }
+        if self.path_prefix.len() > 256 {
+            return Err(RecordError::Decode("path prefix over 256 bytes".into()));
+        }
+        if self
+            .path_prefix
+            .split('/')
+            .any(|seg| seg == ".." || seg.chars().any(|c| c.is_control()))
+        {
+            return Err(RecordError::PathTraversal);
+        }
+        validate_name(&self.subject)
+    }
+}
+
 /// Monotonic revocation list. `serial` only ever grows, so a peer that has seen serial
 /// 7 will refuse a list that claims 6 — a stale list cannot un-revoke a device.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RevocationList {
-    pub version: u8,
-    pub kind: u8,
     pub serial: u64,
     pub revoked: Vec<[u8; 32]>,
 }
 
-pub const REVOCATION_KIND: u8 = 0x03;
-
 impl RevocationList {
     pub fn new(serial: u64) -> Self {
         Self {
-            version: 1,
-            kind: REVOCATION_KIND,
             serial,
             revoked: Vec::new(),
         }
-    }
-
-    pub fn encode(&self) -> Result<Vec<u8>, RecordError> {
-        postcard::to_stdvec(self).map_err(|e| RecordError::Encode(e.to_string()))
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
-        let r: Self =
-            postcard::from_bytes(bytes).map_err(|e| RecordError::Decode(e.to_string()))?;
-        if r.version != 1 || r.kind != REVOCATION_KIND {
-            return Err(RecordError::WrongKind);
-        }
-        Ok(r)
     }
 
     /// Accept a newer list. A lower-or-equal serial is refused, not merged: merging lets
@@ -436,7 +701,36 @@ impl RevocationList {
     pub fn is_revoked(&self, pubkey: &[u8; 32]) -> bool {
         self.revoked.iter().any(|k| k == pubkey)
     }
+
+    /// Add a key and keep the list canonical. Returns false when it was already there,
+    /// so the caller can decide whether that warrants a new serial.
+    pub fn revoke(&mut self, pubkey: [u8; 32]) -> bool {
+        if self.is_revoked(&pubkey) {
+            return false;
+        }
+        self.revoked.push(pubkey);
+        self.revoked.sort_unstable();
+        true
+    }
 }
+
+impl Payload for RevocationList {
+    const KIND: u8 = KIND_REVOCATION;
+
+    fn validate(&self) -> Result<(), RecordError> {
+        // Sorted and deduplicated is the only accepted order: two peers must produce the
+        // same bytes for the same set, or the same list would have two signatures.
+        if self.revoked.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(RecordError::RevocationsNotCanonical);
+        }
+        Ok(())
+    }
+}
+
+/// The three signed objects the M0 code produces, named so call sites read clearly.
+pub type SignedRecord = Signed<DeviceRecord>;
+pub type SignedGrant = Signed<Grant>;
+pub type SignedRevocations = Signed<RevocationList>;
 
 #[cfg(test)]
 mod tests {
@@ -444,6 +738,10 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn seed_key() -> DeviceKey {
+        DeviceKey::from_seed(&[0u8; 32])
     }
 
     #[test]
@@ -464,6 +762,8 @@ mod tests {
         assert_eq!(DeviceId::parse(&printed).unwrap(), id);
         assert_eq!(DeviceId::parse(&printed.to_lowercase()).unwrap(), id);
         assert_eq!(DeviceId::parse(&printed.replace('-', " ")).unwrap(), id);
+        // Rebuilt from the transmitted payload it must be the same id, check group and all.
+        assert_eq!(DeviceId::from_payload(*id.payload()), id);
     }
 
     #[test]
@@ -503,7 +803,7 @@ mod tests {
     fn signing_key_verifies_exact_bytes() {
         let key = DeviceKey::from_seed(&[42u8; 32]);
         let record = DeviceRecord::new(key.pubkey(), "odin box", 1_760_000_000).unwrap();
-        let bytes = record.encode().unwrap();
+        let bytes = record.encode_for_test();
         let sig = key.sign(&bytes);
         assert!(verify(&key.pubkey(), &bytes, &sig));
         let mut tampered = bytes.clone();
@@ -521,8 +821,6 @@ mod tests {
     #[test]
     fn grant_scopes_by_path_segment_not_prefix() {
         let g = Grant {
-            version: 1,
-            kind: GRANT_KIND,
             subject: "odin".into(),
             subject_pubkey: [1u8; 32],
             vault_id: [2u8; 16],
@@ -546,6 +844,25 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_cannot_smuggle_unknown_op_bits() {
+        let g = Grant {
+            subject: "odin".into(),
+            subject_pubkey: [1u8; 32],
+            vault_id: [2u8; 16],
+            path_prefix: "".into(),
+            ops: 0x80,
+            issued_at: 0,
+            expires_at: 1,
+            nonce: [0u8; 16],
+        };
+        assert_eq!(g.validate(), Err(RecordError::OpsUnknown(0x80)));
+        let mut traversal = g.clone();
+        traversal.ops = ops::READ;
+        traversal.path_prefix = "inbox/../../etc".into();
+        assert_eq!(traversal.validate(), Err(RecordError::PathTraversal));
+    }
+
+    #[test]
     fn revocation_lists_only_move_forward() {
         let old = RevocationList::new(7);
         let new = RevocationList::new(8);
@@ -558,8 +875,174 @@ mod tests {
     }
 
     #[test]
+    fn revocation_lists_are_kept_canonical() {
+        let mut list = RevocationList::new(1);
+        assert!(list.revoke([9u8; 32]));
+        assert!(list.revoke([1u8; 32]));
+        assert!(!list.revoke([9u8; 32]), "already revoked, no second serial");
+        assert_eq!(list.revoked, vec![[1u8; 32], [9u8; 32]]);
+        assert_eq!(list.validate(), Ok(()));
+
+        let unsorted = RevocationList {
+            serial: 2,
+            revoked: vec![[9u8; 32], [1u8; 32]],
+        };
+        assert_eq!(
+            unsorted.validate(),
+            Err(RecordError::RevocationsNotCanonical)
+        );
+        let duplicated = RevocationList {
+            serial: 3,
+            revoked: vec![[1u8; 32], [1u8; 32]],
+        };
+        assert_eq!(
+            duplicated.validate(),
+            Err(RecordError::RevocationsNotCanonical)
+        );
+    }
+
+    #[test]
+    fn envelope_round_trips_and_verifies() {
+        let key = DeviceKey::from_seed(&[7u8; 32]);
+        let record = DeviceRecord::new(key.pubkey(), "laptop", 1_700_000_001).unwrap();
+        let signed = SignedRecord::sign(&key, &record).unwrap();
+
+        assert_eq!(signed.kind(), KIND_DEVICE_RECORD);
+        assert_eq!(signed.suite(), SUITE_ED25519);
+        assert_eq!(signed.signer(), key.device_id());
+        assert_eq!(signed.payload().unwrap(), record);
+        assert!(signed.verify(&key.pubkey()));
+
+        let bytes = signed.encode().unwrap();
+        let back = SignedRecord::decode(&bytes).unwrap();
+        assert_eq!(back.encode().unwrap(), bytes);
+        assert!(back.verify(&key.pubkey()));
+        assert_eq!(back.payload().unwrap(), record);
+    }
+
+    #[test]
+    fn every_transmitted_prefix_byte_is_covered_by_the_signature() {
+        let key = DeviceKey::from_seed(&[11u8; 32]);
+        let record = DeviceRecord::new(key.pubkey(), "phone", 1_700_000_002).unwrap();
+        let bytes = SignedRecord::sign(&key, &record).unwrap().encode().unwrap();
+        // Every byte before the signature, flipped one at a time, must fail to verify.
+        for i in 0..bytes.len() - SIG_LEN {
+            let mut tampered = bytes.clone();
+            tampered[i] ^= 0x01;
+            let ok = match SignedRecord::decode(&tampered) {
+                Ok(s) => s.verify(&key.pubkey()),
+                Err(_) => false,
+            };
+            assert!(!ok, "byte {i} is not covered by the signature");
+        }
+    }
+
+    #[test]
+    fn a_signature_is_bound_to_its_signer_id() {
+        let key = DeviceKey::from_seed(&[5u8; 32]);
+        let other = DeviceKey::from_seed(&[6u8; 32]);
+        let record = DeviceRecord::new(key.pubkey(), "tablet", 1_700_000_003).unwrap();
+        let signed = SignedRecord::sign(&key, &record).unwrap();
+        assert!(signed.verify(&key.pubkey()));
+        assert!(
+            !signed.verify(&other.pubkey()),
+            "another key must not satisfy this envelope"
+        );
+    }
+
+    #[test]
+    fn wrong_envelope_version_suite_or_kind_is_rejected() {
+        let key = seed_key();
+        let record = DeviceRecord::new(key.pubkey(), "vector-device", 1_700_000_000).unwrap();
+        let signed = SignedRecord::sign(&key, &record).unwrap();
+
+        let mut bad_version = signed.clone();
+        bad_version.raw.version = 9;
+        let bytes = bad_version.raw.encode().unwrap();
+        assert_eq!(
+            SignedRecord::decode(&bytes),
+            Err(RecordError::EnvelopeVersion(9))
+        );
+
+        let mut bad_suite = signed.clone();
+        bad_suite.raw.suite = 0x42;
+        let bytes = bad_suite.raw.encode().unwrap();
+        assert_eq!(SignedRecord::decode(&bytes), Err(RecordError::Suite(0x42)));
+
+        // The same bytes read as a grant must be refused on kind, not reinterpreted.
+        let bytes = signed.encode().unwrap();
+        assert_eq!(
+            SignedGrant::decode(&bytes),
+            Err(RecordError::KindMismatch {
+                expected: KIND_GRANT,
+                got: KIND_DEVICE_RECORD,
+            })
+        );
+    }
+
+    #[test]
+    fn oversize_payloads_and_trailing_bytes_are_rejected() {
+        let key = seed_key();
+        let mut raw = RawEnvelope {
+            version: ENVELOPE_VERSION,
+            kind: KIND_DEVICE_RECORD,
+            suite: SUITE_ED25519,
+            payload: vec![0u8; MAX_PAYLOAD_BYTES + 1],
+            signer: *key.device_id().payload(),
+            signature: Sig64([0u8; SIG_LEN]),
+        };
+        assert_eq!(
+            SignedRecord::decode(&raw.encode().unwrap()),
+            Err(RecordError::PayloadTooLarge(MAX_PAYLOAD_BYTES + 1))
+        );
+
+        let record = DeviceRecord::new(key.pubkey(), "phone", 0).unwrap();
+        let mut bytes = SignedRecord::sign(&key, &record).unwrap().encode().unwrap();
+        bytes.push(0x00);
+        assert_eq!(
+            SignedRecord::decode(&bytes),
+            Err(RecordError::TrailingBytes(1))
+        );
+
+        // Keep clippy honest about the unused mut in the construction above.
+        raw.payload.clear();
+    }
+
+    #[test]
+    fn grant_and_revocation_envelopes_verify() {
+        let owner = DeviceKey::from_seed(&[21u8; 32]);
+        let grant = Grant {
+            subject: "odin".into(),
+            subject_pubkey: [4u8; 32],
+            vault_id: [2u8; 16],
+            path_prefix: "inbox".into(),
+            ops: ops::READ | ops::APPEND,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            nonce: [8u8; 16],
+        };
+        let signed_grant = SignedGrant::sign(&owner, &grant).unwrap();
+        assert!(signed_grant.verify(&owner.pubkey()));
+        assert_eq!(
+            SignedGrant::decode(&signed_grant.encode().unwrap())
+                .unwrap()
+                .payload()
+                .unwrap(),
+            grant
+        );
+
+        let mut list = RevocationList::new(3);
+        list.revoke([4u8; 32]);
+        let signed_list = SignedRevocations::sign(&owner, &list).unwrap();
+        assert!(signed_list.verify(&owner.pubkey()));
+        let back = SignedRevocations::decode(&signed_list.encode().unwrap()).unwrap();
+        assert_eq!(back.payload().unwrap(), list);
+        assert!(back.payload().unwrap().is_revoked(&[4u8; 32]));
+    }
+
+    #[test]
     fn frozen_vectors() {
-        // These are the §1.9 vectors. If this test changes, an id or an encoding changed.
+        // The §1.9 vectors. If this test changes, an id or an encoding changed.
         let key = DeviceKey::from_seed(&[0u8; 32]);
         assert_eq!(
             hex(&key.pubkey()),
@@ -568,14 +1051,36 @@ mod tests {
         assert_eq!(key.device_id().display(), VECTOR_ID);
 
         let record = DeviceRecord::new(key.pubkey(), "vector-device", 1_700_000_000).unwrap();
-        assert_eq!(hex(&record.encode().unwrap()), VECTOR_RECORD);
-        assert_eq!(hex(&key.sign(&record.encode().unwrap())), VECTOR_SIGNATURE);
+        let signed = SignedRecord::sign(&key, &record).unwrap();
+        assert_eq!(hex(&signed.encode().unwrap()), VECTOR_RECORD_ENVELOPE);
+
+        let grant = Grant {
+            subject: "vector-agent".into(),
+            subject_pubkey: [0x11u8; 32],
+            vault_id: [0x22u8; 16],
+            path_prefix: "notes".into(),
+            ops: ops::READ | ops::APPEND,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            nonce: [0x33u8; 16],
+        };
+        let signed_grant = SignedGrant::sign(&key, &grant).unwrap();
+        assert_eq!(hex(&signed_grant.encode().unwrap()), VECTOR_GRANT_ENVELOPE);
+
+        let mut list = RevocationList::new(1);
+        list.revoke([0x44u8; 32]);
+        let signed_list = SignedRevocations::sign(&key, &list).unwrap();
+        assert_eq!(
+            hex(&signed_list.encode().unwrap()),
+            VECTOR_REVOCATION_ENVELOPE
+        );
     }
 
-    // Filled by `cargo test -- --nocapture print_vectors` once; then frozen.
+    // Filled by `PRINT_VECTORS=1 cargo test -- --nocapture print_vectors` once; then frozen.
     pub const VECTOR_ID: &str = "RTND-J104-0Y6X-YFTW-TX6K";
-    pub const VECTOR_RECORD: &str = "01013b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da290d766563746f722d64657669636580c49fd50c";
-    pub const VECTOR_SIGNATURE: &str = "0e634a1eddeb6a8fe3d083ced3a0ce08b72f8dd98af7c0f173f4fc6816381c2a03cfa95d6e131086117e0503e1ea0ba037e4ed14f728d85f371652a07195a202";
+    pub const VECTOR_RECORD_ENVELOPE: &str = "010101333b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da290d766563746f722d64657669636580c49fd50cc6aad90404078ddf3f5cb320071ecfc209c33556ac8c6f67087982d9df8cb37e9022847b4439236ef39b521a01aa1e4e58072967ff1e598988f770d1615b2f6ec0e29da8beb679be8a07";
+    pub const VECTOR_GRANT_ENVELOPE: &str = "0102015e0c766563746f722d6167656e74111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222056e6f7465730580c49fd50c808aaad50c33333333333333333333333333333333c6aad90404078ddf3f5c50a8cd9fb9b1559e85a110ae57304bf314704f0ebf0d02518dbfd6b52a6d24d32dc7d2a72248d9e6f6f0985bb556f01c0164ac753ede182f48d7762b62e9d301";
+    pub const VECTOR_REVOCATION_ENVELOPE: &str = "0103012201014444444444444444444444444444444444444444444444444444444444444444c6aad90404078ddf3f5cee4b885897ba6c2f500b237eac3635776a26fcfa5049940ae67dbd7cf284cf371029f71ac7861c7ce02c68577a762ca982435cb04cf5d705bd3b7b1a8581b30f";
 
     #[test]
     fn print_vectors() {
@@ -584,10 +1089,45 @@ mod tests {
         }
         let key = DeviceKey::from_seed(&[0u8; 32]);
         let record = DeviceRecord::new(key.pubkey(), "vector-device", 1_700_000_000).unwrap();
-        let bytes = record.encode().unwrap();
+        let signed = SignedRecord::sign(&key, &record).unwrap();
         println!("VECTOR_PUBKEY {}", hex(&key.pubkey()));
         println!("VECTOR_ID {}", key.device_id().display());
-        println!("VECTOR_RECORD {}", hex(&bytes));
-        println!("VECTOR_SIGNATURE {}", hex(&key.sign(&bytes)));
+        println!("VECTOR_RECORD_ENVELOPE {}", hex(&signed.encode().unwrap()));
+        println!(
+            "VECTOR_RECORD_SIGNATURE {}",
+            hex(signed.signature().as_slice())
+        );
+
+        let grant = Grant {
+            subject: "vector-agent".into(),
+            subject_pubkey: [0x11u8; 32],
+            vault_id: [0x22u8; 16],
+            path_prefix: "notes".into(),
+            ops: ops::READ | ops::APPEND,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            nonce: [0x33u8; 16],
+        };
+        let signed_grant = SignedGrant::sign(&key, &grant).unwrap();
+        println!(
+            "VECTOR_GRANT_ENVELOPE {}",
+            hex(&signed_grant.encode().unwrap())
+        );
+
+        let mut list = RevocationList::new(1);
+        list.revoke([0x44u8; 32]);
+        let signed_list = SignedRevocations::sign(&key, &list).unwrap();
+        println!(
+            "VECTOR_REVOCATION_ENVELOPE {}",
+            hex(&signed_list.encode().unwrap())
+        );
+    }
+
+    impl DeviceRecord {
+        /// Test-only canonical bytes, for checking the low-level `verify` helper still
+        /// behaves on raw postcard output.
+        fn encode_for_test(&self) -> Vec<u8> {
+            postcard::to_stdvec(self).unwrap()
+        }
     }
 }
