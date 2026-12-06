@@ -13,5 +13,6 @@ postcard.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 curve25519-dalek.workspace = true
+unicode-normalization.workspace = true
 rand.workspace = true
 zeroize.workspace = true

@@ -188,7 +188,44 @@ signature over `"synkty/sig/v1" || transmitted[..len-64]`:
 A printed id is 20 symbols (16 payload + 4 check) in 5 groups of 4 — 24 characters including the
 separators. `DEVICE_ID_DISPLAY_LEN` is 24; an earlier stub said 23, which no printed id could satisfy.
 
+### 1.10 Canonical paths
+
+A path is the one value two devices must agree on byte for byte. macOS hands applications
+decomposed (NFD) names, Windows accepts a backslash as a separator and a drive letter as an
+absolute root, and `..` is how a scoped grant escapes its prefix. So the rule is to **refuse**,
+never to repair: validation rejects a path that is not already canonical. Normalising on read
+would mean the bytes that were signed and the bytes that are looked up can differ — the same
+class of bug the envelope removed for signed objects.
+
+Every path and every grant `path_prefix` passes this table. The rules are checked in the order
+listed, because the order decides which error a caller sees.
+
+| # | Rule | Accept | Reject |
+|---|------|--------|--------|
+| 1 | not empty (a *prefix* may be empty: the whole vault) | `README.md` | `` (empty path) |
+| 2 | at most 4096 bytes of UTF-8 | 4096 bytes | 4097 bytes |
+| 3 | already NFC — never composed for you | `café` | `café` (decomposed) |
+| 4 | `/` is the only separator | `notes/today.md` | `notes\today.md` (backslash) |
+| 5 | relative: no leading `/` | `notes/today.md` | `/etc/passwd` |
+| 6 | no trailing `/` | `notes/today.md` | `notes/` |
+| 7 | no control characters, NUL included | `notes/a.md` | `notes/a<NUL>.md` |
+| 8 | no empty segment | `notes/today.md` | `notes//today.md` |
+| 9 | no `.` segment | `notes/today.md` | `notes/./today.md` |
+| 10 | no `..` segment | `notes/today.md` | `notes/../../etc/passwd` |
+| 11 | not a drive letter | `notes/12:30 standup.md` | `C:/Users/a.md` |
+| 12 | each segment at most 255 bytes | 255 bytes | 256 bytes |
+
+A backslash anywhere is refused, so a UNC prefix is refused at rule 4 before it is ever considered
+a path. A colon inside a segment is legal (`12:30 standup.md`); only a whole segment of one ASCII
+letter and a colon is a drive letter. Case is preserved and never folded by a write; the
+case-folded comparison key belongs to the log format (`docs/log-format.md` §5), not to this table.
+
+These vectors are frozen and asserted in `crates/synkty-identity/src/path.rs`. The same table
+supplies `log-path-nfc`, `log-path-traversal` and `log-path-oversize` in `docs/log-format.md` §12,
+so the log format does not restate them.
+
 ---
+
 
 ## 2. Sync (M1, not yet specified)
 
