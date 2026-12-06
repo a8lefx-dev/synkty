@@ -1,6 +1,6 @@
 # 0004 — A path that is not canonical is refused, not repaired
 
-- **Status:** proposed
+- **Status:** accepted
 - **Date:** 2026-12-06
 - **Supersedes:** none
 - **Touches:** `docs/protocol.md` §1.10, `docs/log-format.md` §5, `crates/synkty-identity/src/path.rs`, `Grant::validate`
