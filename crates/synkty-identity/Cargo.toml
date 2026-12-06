@@ -1,5 +1,5 @@
 [package]
-name = "fald-identity"
+name = "synkty-identity"
 description = "Device identity, pairing, grants and revocation for synkty"
 version.workspace = true
 edition.workspace = true
@@ -8,3 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+serde.workspace = true
+postcard.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+zeroize.workspace = true
