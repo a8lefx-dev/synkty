@@ -87,8 +87,8 @@ prev = BLAKE3( "synkty/chain/v1" || bytes of the previous entry, including its s
 
 ## 5. Paths
 
-Vault-relative UTF-8, `/` separators, NFC. Rejected: absolute paths, drive letters, UNC prefixes,
-empty components, `.` and `..`, backslashes, NUL and other control characters. A component is at
+Vault-relative UTF-8, `/` separators, NFC. The rule table is `docs/protocol.md` §1.10 and is not
+restated here: a path that is not already canonical is refused, never repaired. A component is at
 most 255 UTF-8 bytes; the logical path is at most 4,096. Case and on-disk Unicode spelling are
 preserved and never normalised by a rename; comparison uses the documented NFC plus default
 case-fold key so that a later platform cannot turn a comparison into an overwrite.
@@ -175,9 +175,9 @@ tests nothing.
 | `log-seq-gap` | a missing sequence number is a permanent error | not frozen |
 | `log-seen-unsorted` | unsorted `seen` is refused, not repaired | not frozen |
 | `log-seen-duplicate` | duplicate `(dev, epoch)` in `seen` is refused | not frozen |
-| `log-path-nfc` | an NFD path is refused | not frozen |
-| `log-path-traversal` | `..` and absolute paths are refused | not frozen |
-| `log-path-oversize` | a 256-byte component and a 4,097-byte path are refused | not frozen |
+| `log-path-nfc` | an NFD path is refused | protocol §1.10, rule 3 |
+| `log-path-traversal` | `..` and absolute paths are refused | protocol §1.10, rules 5 and 10 |
+| `log-path-oversize` | a 256-byte component and a 4,097-byte path are refused | protocol §1.10, rules 2 and 12 |
 | `log-delete` | a delete has a zero `blob`, zero `size`, and flags bit 0 set | not frozen |
 | `log-grant-expired` | an entry under an expired grant is refused with a named error | not frozen |
 | `log-revoke-cutoff` | an entry past the cutoff is refused even with `seen` omitting the revocation | not frozen |

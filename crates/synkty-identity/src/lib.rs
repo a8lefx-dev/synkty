@@ -14,6 +14,8 @@
 //! bytes *before* the signature field, so a verifier never re-encodes. The decision and
 //! its consequences are recorded in `docs/decisions/0002-signed-envelope.md`.
 
+pub mod path;
+
 use std::marker::PhantomData;
 
 use curve25519_dalek::montgomery::MontgomeryPoint;
@@ -692,7 +694,7 @@ pub enum RecordError {
     EncryptionKeyLength(usize),
     BadEncryptionKey,
     EpochZero,
-    PathTraversal,
+    Path(crate::path::PathError),
     OpsUnknown(u8),
     RevocationsNotCanonical,
     Encode(String),
@@ -722,7 +724,10 @@ impl std::fmt::Display for RecordError {
             }
             RecordError::BadEncryptionKey => write!(f, "encryption key is all zero"),
             RecordError::EpochZero => write!(f, "key epoch 0 is reserved for \"no key\""),
-            RecordError::PathTraversal => write!(f, "path prefix contains a `..` segment"),
+            RecordError::Path(path::PathError::DotDotSegment) => {
+                write!(f, "path prefix contains a `..` segment")
+            }
+            RecordError::Path(e) => write!(f, "invalid path prefix: {e}"),
             RecordError::OpsUnknown(b) => write!(f, "unknown op bits {b:#04x}"),
             RecordError::RevocationsNotCanonical => {
                 write!(f, "revocation list is not sorted and deduplicated")
@@ -786,16 +791,8 @@ impl Payload for Grant {
         if self.ops & !ops::ALL != 0 {
             return Err(RecordError::OpsUnknown(self.ops));
         }
-        if self.path_prefix.len() > 256 {
-            return Err(RecordError::Decode("path prefix over 256 bytes".into()));
-        }
-        if self
-            .path_prefix
-            .split('/')
-            .any(|seg| seg == ".." || seg.chars().any(|c| c.is_control()))
-        {
-            return Err(RecordError::PathTraversal);
-        }
+        // One validator for every path and prefix in the protocol.
+        path::validate_prefix(&self.path_prefix).map_err(RecordError::Path)?;
         validate_name(&self.subject)
     }
 }
@@ -1000,7 +997,10 @@ mod tests {
         let mut traversal = g.clone();
         traversal.ops = ops::READ;
         traversal.path_prefix = "inbox/../../etc".into();
-        assert_eq!(traversal.validate(), Err(RecordError::PathTraversal));
+        assert_eq!(
+            traversal.validate(),
+            Err(RecordError::Path(path::PathError::DotDotSegment))
+        );
     }
 
     #[test]
