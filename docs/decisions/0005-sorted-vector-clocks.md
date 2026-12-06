@@ -1,6 +1,6 @@
 # 0005 — A vector clock is refused, not sorted
 
-- **Status:** proposed
+- **Status:** accepted
 - **Date:** 2026-12-06
 - **Supersedes:** none
 - **Touches:** `docs/log-format.md` §2 and §12, `crates/synkty-identity/src/clock.rs`, `crates/synkty-identity/tests/clock_vectors.rs`, `crates/synkty-identity/tests/vectors/clock/`

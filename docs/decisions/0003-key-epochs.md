@@ -1,6 +1,6 @@
 # 0003 — the record carries its encryption key and epoch
 
-- **Status:** proposed (owner acceptance pending; an agent may only draft)
+- **Status:** accepted
 - **Date:** 2026-12-05
 - **Supersedes:** none
 - **Touches:** `docs/protocol.md` §1.1, §1.4, §1.9; `crates/synkty-identity`; checklist 0.1.0-05

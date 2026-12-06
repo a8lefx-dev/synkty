@@ -1,6 +1,6 @@
 # 0002 — one `Signed<T>` envelope for every signed object
 
-- **Status:** proposed (owner acceptance pending; an agent may only draft)
+- **Status:** accepted
 - **Date:** 2026-12-05
 - **Supersedes:** none
 - **Touches:** `docs/protocol.md` §1.3–1.6 and §1.9, `crates/synkty-identity`, checklist 0.1.0-03
