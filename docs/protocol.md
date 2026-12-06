@@ -16,6 +16,13 @@ One Ed25519 keypair per device. Generated on first run, stored at
 `$XDG_CONFIG_HOME/synkty/identity.key` with mode `0600`, never exported by any command and
 never logged. There is no certificate, no CA, no expiry: the identity **is** the key.
 
+A second, **separately rotatable** X25519 keypair is stored beside it at
+`$XDG_CONFIG_HOME/synkty/encryption.key`, mode `0600`, exactly **36 bytes**:
+`key_epoch: u32 little endian ‖ secret: [u8; 32]`. It is not derived from the Ed25519 scalar —
+deriving it would tie the DH key to the signing key and make one rotation force the other.
+The epoch lives in the same file as the secret so a key and its generation cannot drift apart.
+Epoch 0 is reserved for "no key" and refused.
+
 ### 1.2 Device id
 
 ```
@@ -67,13 +74,16 @@ Signed {
 
 ```
 DeviceRecord {          // payload; version and kind come from the envelope
-  pubkey:   [u8; 32],
-  name:     String,     // human label, 1..=64 bytes, no control characters
-  added_at: i64,
+  pubkey:     [u8; 32], // Ed25519 signing key
+  x25519_pub: [u8; 32], // X25519 encryption key, at key_epoch below
+  key_epoch:  u32,      // generation of the encryption key; 0 is not a valid epoch
+  name:       String,   // human label, 1..=64 bytes, no control characters
+  added_at:   i64,
 }
 ```
 
-Self-signed with the same key, `kind = 0x01`. A record on its own proves possession of the key, not
+An all-zero `x25519_pub` and `key_epoch = 0` are both refused at decode: a record that cannot
+take part in a key exchange is not a record. Self-signed with the same key, `kind = 0x01`. A record on its own proves possession of the key, not
 trustworthiness: trust comes only from pairing (§1.7) or an explicit `synkty devices add`
 where a human compares fingerprints.
 
@@ -154,15 +164,16 @@ public key `3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29`,
 device id `RTND-J104-0Y6X-YFTW-TX6K`. If any of these change, an id or an encoding changed and a new
 version is required.
 
-**Device record envelope** — `DeviceRecord { name = "vector-device", added_at = 1700000000 }`.
-The first six bytes show the layout: `01` version, `01` kind record, `01` suite Ed25519, `33` payload
-length 51, then the payload, then the 10-byte signer and the 64-byte signature:
+**Device record envelope** — `DeviceRecord { pubkey = the vector key, x25519_pub = the public half of
+encryption seed 0x55 × 32 at key_epoch 1, name = "vector-device", added_at = 1700000000 }`.
+The first bytes show the layout: `01` version, `01` kind record, `01` suite Ed25519, `54` payload
+length 84, then the payload, then the 10-byte signer and the 64-byte signature:
 
-`010101333b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da290d766563746f722d64657669636580c49fd50cc6aad90404078ddf3f5cb320071ecfc209c33556ac8c6f67087982d9df8cb37e9022847b4439236ef39b521a01aa1e4e58072967ff1e598988f770d1615b2f6ec0e29da8beb679be8a07`
+`010101543b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da2938ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c67010d766563746f722d64657669636580c49fd50cc6aad90404078ddf3f5c660fa08cc5860eb3558f78238afc110e36e16a8443361ccae11f9716921e01172a7da970beea0815dff82ab09ac82b12ae18d3eccd1deb94f48fb13d2f486305`
 
 signature over `"synkty/sig/v1" || transmitted[..len-64]`:
 
-`b320071ecfc209c33556ac8c6f67087982d9df8cb37e9022847b4439236ef39b521a01aa1e4e58072967ff1e598988f770d1615b2f6ec0e29da8beb679be8a07`
+`660fa08cc5860eb3558f78238afc110e36e16a8443361ccae11f9716921e01172a7da970beea0815dff82ab09ac82b12ae18d3eccd1deb94f48fb13d2f486305`
 
 **Grant envelope** — `Grant { subject = "vector-agent", subject_pubkey = 0x11 × 32, vault_id =
 0x22 × 16, path_prefix = "notes", ops = READ|APPEND, issued_at = 1700000000, expires_at =

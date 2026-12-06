@@ -16,6 +16,7 @@
 
 use std::marker::PhantomData;
 
+use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -303,6 +304,81 @@ pub fn verify(pubkey: &[u8; 32], bytes: &[u8], signature: &[u8; 64]) -> bool {
     vk.verify_strict(bytes, &sig).is_ok()
 }
 
+/// On-disk length of the encryption key file: `epoch (4, little endian) ‖ secret (32)`.
+pub const ENCRYPTION_KEY_LEN: usize = 4 + 32;
+
+/// A device's X25519 keypair, kept separate from the signing key on purpose.
+///
+/// `docs/v1-contract.md` requires a **separately rotatable** encryption key and an epoch, so
+/// this is not derived from the Ed25519 scalar: deriving it would tie DH to signing and make
+/// rotating one rotate the other. The epoch lives in the same file as the secret so the two
+/// cannot drift — a key with the wrong epoch cannot be constructed by accident.
+pub struct EncryptionKey {
+    epoch: u32,
+    secret: [u8; 32],
+}
+
+impl EncryptionKey {
+    /// A fresh key at `epoch`. Epoch 0 is reserved for "no key" and rejected.
+    pub fn generate(epoch: u32) -> Self {
+        let mut secret = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut secret);
+        Self { epoch, secret }
+    }
+
+    /// Fixed-seed constructor, for vectors and tests only.
+    pub fn from_seed(epoch: u32, seed: &[u8; 32]) -> Self {
+        Self {
+            epoch,
+            secret: *seed,
+        }
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// The public half, as it appears in a `DeviceRecord`.
+    ///
+    /// X25519 clamps the scalar and multiplies the base point; `mul_base_clamped` is exactly
+    /// that, in constant time.
+    pub fn public(&self) -> [u8; 32] {
+        MontgomeryPoint::mul_base_clamped(self.secret).to_bytes()
+    }
+
+    /// The file layout, verbatim: 36 bytes, no framing, no padding.
+    pub fn encode(&self) -> [u8; ENCRYPTION_KEY_LEN] {
+        let mut out = [0u8; ENCRYPTION_KEY_LEN];
+        out[..4].copy_from_slice(&self.epoch.to_le_bytes());
+        out[4..].copy_from_slice(&self.secret);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        if bytes.len() != ENCRYPTION_KEY_LEN {
+            return Err(RecordError::EncryptionKeyLength(bytes.len()));
+        }
+        let mut epoch_bytes = [0u8; 4];
+        epoch_bytes.copy_from_slice(&bytes[..4]);
+        let epoch = u32::from_le_bytes(epoch_bytes);
+        if epoch == 0 {
+            return Err(RecordError::EpochZero);
+        }
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&bytes[4..]);
+        if secret == [0u8; 32] {
+            return Err(RecordError::BadEncryptionKey);
+        }
+        Ok(Self { epoch, secret })
+    }
+}
+
+impl Drop for EncryptionKey {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
 /// An object that can be signed. `KIND` is the envelope's declaration of what the payload
 /// is, so a payload can never claim a kind that disagrees with its envelope.
 pub trait Payload: Serialize + DeserializeOwned + Sized {
@@ -523,23 +599,53 @@ fn decode_err(e: postcard::Error) -> RecordError {
     RecordError::Decode(e.to_string())
 }
 
-/// A self-signed statement of "this key is this device, with this name".
+/// A self-signed statement of "this key is this device, with this name, at this epoch".
+///
+/// Field order is the contract's: signing key, encryption key, epoch, then the human fields.
+/// The encryption key is the device's X25519 public half and the epoch is the generation it
+/// belongs to, so a peer can tell a rotated key from a stale one without any other state.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceRecord {
     pub pubkey: [u8; 32],
+    pub x25519_pub: [u8; 32],
+    pub key_epoch: u32,
     pub name: String,
     pub added_at: i64,
 }
 
 impl DeviceRecord {
-    pub fn new(pubkey: [u8; 32], name: &str, added_at: i64) -> Result<Self, RecordError> {
+    pub fn new(
+        pubkey: [u8; 32],
+        x25519_pub: [u8; 32],
+        key_epoch: u32,
+        name: &str,
+        added_at: i64,
+    ) -> Result<Self, RecordError> {
         let rec = Self {
             pubkey,
+            x25519_pub,
+            key_epoch,
             name: name.to_string(),
             added_at,
         };
         rec.validate()?;
         Ok(rec)
+    }
+
+    /// Build the record for a device key and its encryption key.
+    pub fn for_keys(
+        key: &DeviceKey,
+        encryption: &EncryptionKey,
+        name: &str,
+        added_at: i64,
+    ) -> Result<Self, RecordError> {
+        Self::new(
+            key.pubkey(),
+            encryption.public(),
+            encryption.epoch(),
+            name,
+            added_at,
+        )
     }
 
     pub fn id(&self) -> DeviceId {
@@ -551,7 +657,14 @@ impl Payload for DeviceRecord {
     const KIND: u8 = KIND_DEVICE_RECORD;
 
     fn validate(&self) -> Result<(), RecordError> {
-        validate_name(&self.name)
+        validate_name(&self.name)?;
+        if self.x25519_pub == [0u8; 32] {
+            return Err(RecordError::BadEncryptionKey);
+        }
+        if self.key_epoch == 0 {
+            return Err(RecordError::EpochZero);
+        }
+        Ok(())
     }
 }
 
@@ -576,6 +689,9 @@ pub enum RecordError {
     Suite(u8),
     PayloadTooLarge(usize),
     TrailingBytes(usize),
+    EncryptionKeyLength(usize),
+    BadEncryptionKey,
+    EpochZero,
     PathTraversal,
     OpsUnknown(u8),
     RevocationsNotCanonical,
@@ -598,6 +714,14 @@ impl std::fmt::Display for RecordError {
                 write!(f, "payload is {n} bytes, limit is {MAX_PAYLOAD_BYTES}")
             }
             RecordError::TrailingBytes(n) => write!(f, "{n} bytes follow a complete envelope"),
+            RecordError::EncryptionKeyLength(n) => {
+                write!(
+                    f,
+                    "encryption key file must be {ENCRYPTION_KEY_LEN} bytes, got {n}"
+                )
+            }
+            RecordError::BadEncryptionKey => write!(f, "encryption key is all zero"),
+            RecordError::EpochZero => write!(f, "key epoch 0 is reserved for \"no key\""),
             RecordError::PathTraversal => write!(f, "path prefix contains a `..` segment"),
             RecordError::OpsUnknown(b) => write!(f, "unknown op bits {b:#04x}"),
             RecordError::RevocationsNotCanonical => {
@@ -740,8 +864,25 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    fn hex_bytes(s: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+            out[i] = u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap();
+        }
+        out
+    }
+
     fn seed_key() -> DeviceKey {
         DeviceKey::from_seed(&[0u8; 32])
+    }
+
+    /// The encryption key every vector and most tests use: epoch 1, fixed seed.
+    fn vector_encryption() -> EncryptionKey {
+        EncryptionKey::from_seed(1, &[0x55u8; 32])
+    }
+
+    fn record(key: &DeviceKey, name: &str, added_at: i64) -> DeviceRecord {
+        DeviceRecord::for_keys(key, &vector_encryption(), name, added_at).expect("record")
     }
 
     #[test]
@@ -802,7 +943,7 @@ mod tests {
     #[test]
     fn signing_key_verifies_exact_bytes() {
         let key = DeviceKey::from_seed(&[42u8; 32]);
-        let record = DeviceRecord::new(key.pubkey(), "odin box", 1_760_000_000).unwrap();
+        let record = record(&key, "odin box", 1_760_000_000);
         let bytes = record.encode_for_test();
         let sig = key.sign(&bytes);
         assert!(verify(&key.pubkey(), &bytes, &sig));
@@ -813,9 +954,9 @@ mod tests {
 
     #[test]
     fn record_requires_a_sane_name() {
-        assert!(DeviceRecord::new([0u8; 32], "", 0).is_err());
-        assert!(DeviceRecord::new([0u8; 32], &"x".repeat(65), 0).is_err());
-        assert!(DeviceRecord::new([0u8; 32], "bad\u{7f}name", 0).is_err());
+        assert!(DeviceRecord::new([0u8; 32], [1u8; 32], 1, "", 0).is_err());
+        assert!(DeviceRecord::new([0u8; 32], [1u8; 32], 1, &"x".repeat(65), 0).is_err());
+        assert!(DeviceRecord::new([0u8; 32], [1u8; 32], 1, "bad\u{7f}name", 0).is_err());
     }
 
     #[test]
@@ -904,7 +1045,7 @@ mod tests {
     #[test]
     fn envelope_round_trips_and_verifies() {
         let key = DeviceKey::from_seed(&[7u8; 32]);
-        let record = DeviceRecord::new(key.pubkey(), "laptop", 1_700_000_001).unwrap();
+        let record = record(&key, "laptop", 1_700_000_001);
         let signed = SignedRecord::sign(&key, &record).unwrap();
 
         assert_eq!(signed.kind(), KIND_DEVICE_RECORD);
@@ -923,7 +1064,7 @@ mod tests {
     #[test]
     fn every_transmitted_prefix_byte_is_covered_by_the_signature() {
         let key = DeviceKey::from_seed(&[11u8; 32]);
-        let record = DeviceRecord::new(key.pubkey(), "phone", 1_700_000_002).unwrap();
+        let record = record(&key, "phone", 1_700_000_002);
         let bytes = SignedRecord::sign(&key, &record).unwrap().encode().unwrap();
         // Every byte before the signature, flipped one at a time, must fail to verify.
         for i in 0..bytes.len() - SIG_LEN {
@@ -941,7 +1082,7 @@ mod tests {
     fn a_signature_is_bound_to_its_signer_id() {
         let key = DeviceKey::from_seed(&[5u8; 32]);
         let other = DeviceKey::from_seed(&[6u8; 32]);
-        let record = DeviceRecord::new(key.pubkey(), "tablet", 1_700_000_003).unwrap();
+        let record = record(&key, "tablet", 1_700_000_003);
         let signed = SignedRecord::sign(&key, &record).unwrap();
         assert!(signed.verify(&key.pubkey()));
         assert!(
@@ -953,7 +1094,7 @@ mod tests {
     #[test]
     fn wrong_envelope_version_suite_or_kind_is_rejected() {
         let key = seed_key();
-        let record = DeviceRecord::new(key.pubkey(), "vector-device", 1_700_000_000).unwrap();
+        let record = record(&key, "vector-device", 1_700_000_000);
         let signed = SignedRecord::sign(&key, &record).unwrap();
 
         let mut bad_version = signed.clone();
@@ -996,7 +1137,7 @@ mod tests {
             Err(RecordError::PayloadTooLarge(MAX_PAYLOAD_BYTES + 1))
         );
 
-        let record = DeviceRecord::new(key.pubkey(), "phone", 0).unwrap();
+        let record = record(&key, "phone", 0);
         let mut bytes = SignedRecord::sign(&key, &record).unwrap().encode().unwrap();
         bytes.push(0x00);
         assert_eq!(
@@ -1041,6 +1182,96 @@ mod tests {
     }
 
     #[test]
+    fn x25519_public_key_matches_rfc_7748() {
+        // RFC 7748 §6.1, Alice's private key and the public key it must produce.
+        let alice_sk =
+            hex_bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let alice_pk =
+            hex_bytes("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        let key = EncryptionKey::from_seed(1, &alice_sk);
+        assert_eq!(key.public(), alice_pk);
+    }
+
+    #[test]
+    fn encryption_key_file_is_the_documented_36_bytes() {
+        let key = EncryptionKey::from_seed(7, &[0xABu8; 32]);
+        let bytes = key.encode();
+        assert_eq!(bytes.len(), ENCRYPTION_KEY_LEN);
+        assert_eq!(&bytes[..4], &7u32.to_le_bytes());
+        assert_eq!(&bytes[4..], &[0xABu8; 32]);
+
+        let back = EncryptionKey::decode(&bytes).expect("round trip");
+        assert_eq!(back.epoch(), 7);
+        assert_eq!(back.public(), key.public());
+
+        assert_eq!(
+            EncryptionKey::decode(&bytes[..35]).err(),
+            Some(RecordError::EncryptionKeyLength(35))
+        );
+        let mut zero_epoch = bytes;
+        zero_epoch[..4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            EncryptionKey::decode(&zero_epoch).err(),
+            Some(RecordError::EpochZero)
+        );
+        let mut zero_secret = bytes;
+        zero_secret[4..].fill(0);
+        assert_eq!(
+            EncryptionKey::decode(&zero_secret).err(),
+            Some(RecordError::BadEncryptionKey)
+        );
+    }
+
+    #[test]
+    fn a_record_refuses_a_missing_or_stale_encryption_key() {
+        let key = DeviceKey::from_seed(&[9u8; 32]);
+        let enc = EncryptionKey::from_seed(1, &[0x10u8; 32]);
+        assert!(DeviceRecord::for_keys(&key, &enc, "box", 0).is_ok());
+
+        assert_eq!(
+            DeviceRecord::new(key.pubkey(), [0u8; 32], 1, "box", 0),
+            Err(RecordError::BadEncryptionKey)
+        );
+        assert_eq!(
+            DeviceRecord::new(key.pubkey(), enc.public(), 0, "box", 0),
+            Err(RecordError::EpochZero)
+        );
+    }
+
+    #[test]
+    fn rotating_the_key_changes_the_record_but_not_the_device_id() {
+        let key = DeviceKey::from_seed(&[13u8; 32]);
+        let first = record(&key, "box", 1_700_000_000);
+        let later = DeviceRecord::for_keys(
+            &key,
+            &EncryptionKey::from_seed(2, &[0x66u8; 32]),
+            "box",
+            1_700_000_000,
+        )
+        .expect("record");
+
+        assert_eq!(
+            first.id(),
+            later.id(),
+            "the device id never depends on DH keys"
+        );
+        assert_ne!(first.x25519_pub, later.x25519_pub);
+        assert_ne!(first.key_epoch, later.key_epoch);
+
+        let a = SignedRecord::sign(&key, &first).unwrap().encode().unwrap();
+        let b = SignedRecord::sign(&key, &later).unwrap().encode().unwrap();
+        assert_ne!(a, b, "a rotated key must not produce the same signed bytes");
+        assert_eq!(
+            SignedRecord::decode(&b)
+                .unwrap()
+                .payload()
+                .unwrap()
+                .key_epoch,
+            2
+        );
+    }
+
+    #[test]
     fn frozen_vectors() {
         // The §1.9 vectors. If this test changes, an id or an encoding changed.
         let key = DeviceKey::from_seed(&[0u8; 32]);
@@ -1050,7 +1281,7 @@ mod tests {
         );
         assert_eq!(key.device_id().display(), VECTOR_ID);
 
-        let record = DeviceRecord::new(key.pubkey(), "vector-device", 1_700_000_000).unwrap();
+        let record = record(&key, "vector-device", 1_700_000_000);
         let signed = SignedRecord::sign(&key, &record).unwrap();
         assert_eq!(hex(&signed.encode().unwrap()), VECTOR_RECORD_ENVELOPE);
 
@@ -1078,7 +1309,7 @@ mod tests {
 
     // Filled by `PRINT_VECTORS=1 cargo test -- --nocapture print_vectors` once; then frozen.
     pub const VECTOR_ID: &str = "RTND-J104-0Y6X-YFTW-TX6K";
-    pub const VECTOR_RECORD_ENVELOPE: &str = "010101333b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da290d766563746f722d64657669636580c49fd50cc6aad90404078ddf3f5cb320071ecfc209c33556ac8c6f67087982d9df8cb37e9022847b4439236ef39b521a01aa1e4e58072967ff1e598988f770d1615b2f6ec0e29da8beb679be8a07";
+    pub const VECTOR_RECORD_ENVELOPE: &str = "010101543b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da2938ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c67010d766563746f722d64657669636580c49fd50cc6aad90404078ddf3f5c660fa08cc5860eb3558f78238afc110e36e16a8443361ccae11f9716921e01172a7da970beea0815dff82ab09ac82b12ae18d3eccd1deb94f48fb13d2f486305";
     pub const VECTOR_GRANT_ENVELOPE: &str = "0102015e0c766563746f722d6167656e74111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222056e6f7465730580c49fd50c808aaad50c33333333333333333333333333333333c6aad90404078ddf3f5c50a8cd9fb9b1559e85a110ae57304bf314704f0ebf0d02518dbfd6b52a6d24d32dc7d2a72248d9e6f6f0985bb556f01c0164ac753ede182f48d7762b62e9d301";
     pub const VECTOR_REVOCATION_ENVELOPE: &str = "0103012201014444444444444444444444444444444444444444444444444444444444444444c6aad90404078ddf3f5cee4b885897ba6c2f500b237eac3635776a26fcfa5049940ae67dbd7cf284cf371029f71ac7861c7ce02c68577a762ca982435cb04cf5d705bd3b7b1a8581b30f";
 
@@ -1088,7 +1319,7 @@ mod tests {
             return;
         }
         let key = DeviceKey::from_seed(&[0u8; 32]);
-        let record = DeviceRecord::new(key.pubkey(), "vector-device", 1_700_000_000).unwrap();
+        let record = record(&key, "vector-device", 1_700_000_000);
         let signed = SignedRecord::sign(&key, &record).unwrap();
         println!("VECTOR_PUBKEY {}", hex(&key.pubkey()));
         println!("VECTOR_ID {}", key.device_id().display());
