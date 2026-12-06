@@ -83,8 +83,8 @@ fn init_key() -> Result<(DeviceKey, EncryptionKey), String> {
         }
     }
     let key = DeviceKey::generate();
-    let seed = key.seed();
-    write_secret(&path, &seed)?;
+    // `Seed` zeroises itself on drop; there is no second copy to forget about.
+    write_secret(&path, key.seed().as_bytes())?;
 
     // The encryption key starts at epoch 1. It is a separate secret from the signing key on
     // purpose: rotating one must never rotate the other.

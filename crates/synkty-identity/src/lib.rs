@@ -248,10 +248,61 @@ impl DeviceId {
     }
 }
 
+/// A signing seed on its way to or from disk.
+///
+/// The raw `[u8; 32]` that [`DeviceKey::seed`] used to hand out was a footgun: an array cannot
+/// zeroise itself on drop, cannot refuse to be printed, and carries no type-level marker that it
+/// is secret. This wrapper is the smallest thing that has all three, so a caller can move a seed
+/// around without being one `{:?}` away from writing a private key into a log.
+pub struct Seed([u8; 32]);
+
+impl Seed {
+    /// The bytes, for writing the key file. Borrowed, not copied, so there is no second copy to
+    /// forget to zeroise.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for Seed {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl Zeroize for Seed {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl std::fmt::Debug for Seed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Seed(<redacted>)")
+    }
+}
+
 /// A device's long-term keypair. Signing keys never leave the process that loaded them
 /// except as a file the operator owns; no command prints them.
 pub struct DeviceKey {
     signing: SigningKey,
+}
+
+impl std::fmt::Debug for DeviceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Deliberately not delegating to `SigningKey`'s own `Debug`: that would make this type's
+        // redaction depend on a dependency's impl staying safe across versions. Public data only:
+        // the device id and the verifying key are the things a person needs to identify a device.
+        f.debug_struct("DeviceKey")
+            .field("device_id", &DeviceId::for_key(&self.pubkey()).display())
+            .finish_non_exhaustive()
+    }
 }
 
 impl DeviceKey {
@@ -269,9 +320,10 @@ impl DeviceKey {
         }
     }
 
-    /// The 32-byte seed, for the on-disk file. Zeroized by the caller.
-    pub fn seed(&self) -> [u8; 32] {
-        self.signing.to_bytes()
+    /// The 32-byte seed, for the on-disk file, wrapped so it cannot be printed and is zeroised
+    /// when it goes out of scope.
+    pub fn seed(&self) -> Seed {
+        Seed(self.signing.to_bytes())
     }
 
     pub fn pubkey(&self) -> [u8; 32] {
@@ -285,15 +337,6 @@ impl DeviceKey {
     /// Sign the exact bytes that go on the wire.
     pub fn sign(&self, bytes: &[u8]) -> [u8; 64] {
         self.signing.sign(bytes).to_bytes()
-    }
-}
-
-impl Drop for DeviceKey {
-    fn drop(&mut self) {
-        // ed25519-dalek's SigningKey is already Zeroize-on-drop; this keeps the intent
-        // explicit for anyone reading the type, and covers our own copies.
-        let mut seed = self.signing.to_bytes();
-        seed.zeroize();
     }
 }
 
@@ -379,6 +422,17 @@ impl EncryptionKey {
 impl Drop for EncryptionKey {
     fn drop(&mut self) {
         self.secret.zeroize();
+    }
+}
+
+impl std::fmt::Debug for EncryptionKey {
+    /// Never derived. A derived `Debug` would print the secret, and the first person to debug a
+    /// key-handling path would paste it into an issue.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptionKey")
+            .field("epoch", &self.epoch)
+            .field("secret", &"<redacted>")
+            .finish()
     }
 }
 
@@ -1077,6 +1131,85 @@ mod tests {
             };
             assert!(!ok, "byte {i} is not covered by the signature");
         }
+    }
+
+    /// A key that appears in a diagnostic is a key that appears in a bug report.
+    ///
+    /// This asserts on the *absence* of the secret in every rendering we own, and on the presence
+    /// of a redaction marker so the test cannot pass by formatting nothing.
+    #[test]
+    fn no_secret_reaches_a_diagnostic() {
+        let seed = [0x5au8; 32];
+        let seed_hex = hex(&seed);
+        let seed_decimal = format!("{:?}", seed.to_vec());
+
+        let encryption = EncryptionKey::from_seed(3, &seed);
+        let device = DeviceKey::from_seed(&seed);
+
+        let rendered = [
+            format!("{encryption:?}"),
+            format!("{device:?}"),
+            format!("{:?}", device.seed()),
+            format!("{:?}", (&encryption,)),
+            format!("{:?}", Some(device.seed())),
+            format!("{:?}", vec![encryption.epoch(), 0]),
+        ];
+        for text in &rendered {
+            assert!(
+                !text.contains(&seed_hex),
+                "a diagnostic leaked the seed in hex: {text}"
+            );
+            assert!(
+                !text.contains(&seed_decimal),
+                "a diagnostic leaked the seed as numbers: {text}"
+            );
+        }
+
+        // ...and it is redacted rather than merely unprintable.
+        assert!(format!("{encryption:?}").contains("<redacted>"));
+        assert_eq!(format!("{:?}", device.seed()), "Seed(<redacted>)");
+        // The device key still identifies itself: redaction must not make the type useless.
+        let id = DeviceId::for_key(&device.pubkey()).display();
+        assert!(
+            format!("{device:?}").contains(&id),
+            "debug should name the device id"
+        );
+    }
+
+    #[test]
+    fn a_decode_error_never_quotes_the_key_it_refused() {
+        let seed = [0x5au8; 32];
+        let seed_hex = hex(&seed);
+
+        let mut too_long = 3u32.to_le_bytes().to_vec();
+        too_long.extend(seed);
+        too_long.push(0);
+
+        let wrong_length = EncryptionKey::decode(&too_long).unwrap_err();
+        let all_zero = EncryptionKey::decode(&[
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0,
+        ])
+        .unwrap_err();
+
+        for err in [&wrong_length, &all_zero] {
+            let text = format!("{err} {err:?}");
+            assert!(!text.contains(&seed_hex), "an error quoted the key: {text}");
+        }
+    }
+
+    #[test]
+    fn the_seed_wrapper_carries_the_same_bytes_it_was_built_from() {
+        let seed = [7u8; 32];
+        let device = DeviceKey::from_seed(&seed);
+        assert_eq!(device.seed().as_bytes(), &seed);
+    }
+
+    fn assert_zeroize<T: Zeroize>() {}
+
+    #[test]
+    fn secret_types_zeroize_on_drop() {
+        assert_zeroize::<Seed>();
     }
 
     #[test]
