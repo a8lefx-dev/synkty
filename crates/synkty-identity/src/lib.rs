@@ -598,8 +598,16 @@ impl<P: Payload> Signed<P> {
 
     /// The decoded payload. Cheap enough to call repeatedly; every call re-checks shape
     /// so a tampered payload cannot slip through as a valid object.
+    ///
+    /// Trailing bytes *inside* the payload are refused, not ignored. `postcard::from_bytes`
+    /// accepts them, which would give one signed object two encodings — and the protocol's
+    /// claim is one. The envelope level already refuses trailing bytes for the same reason;
+    /// this closes the same hole one level down.
     pub fn payload(&self) -> Result<P, RecordError> {
-        let p: P = postcard::from_bytes(&self.raw.payload).map_err(decode_err)?;
+        let (p, rest) = postcard::take_from_bytes::<P>(&self.raw.payload).map_err(decode_err)?;
+        if !rest.is_empty() {
+            return Err(RecordError::PayloadTrailing(rest.len()));
+        }
         p.validate()?;
         Ok(p)
     }
@@ -749,6 +757,7 @@ pub enum RecordError {
     Suite(u8),
     PayloadTooLarge(usize),
     TrailingBytes(usize),
+    PayloadTrailing(usize),
     EncryptionKeyLength(usize),
     BadEncryptionKey,
     EpochZero,
@@ -781,6 +790,9 @@ impl std::fmt::Display for RecordError {
                 write!(f, "payload is {n} bytes, limit is {MAX_PAYLOAD_BYTES}")
             }
             RecordError::TrailingBytes(n) => write!(f, "{n} bytes follow a complete envelope"),
+            RecordError::PayloadTrailing(n) => {
+                write!(f, "{n} bytes follow a complete payload inside the envelope")
+            }
             RecordError::EncryptionKeyLength(n) => {
                 write!(
                     f,
