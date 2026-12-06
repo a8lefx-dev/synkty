@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use synkty_identity::{
-    DeviceId, DeviceKey, EncryptionKey, RevocationList, SignedGrant, SignedRecord,
+    revocation, DeviceId, DeviceKey, EncryptionKey, RevocationList, SignedGrant, SignedRecord,
     SignedRevocations,
 };
 
@@ -190,6 +190,15 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Seconds since the Unix epoch, for `revoked_at`. A clock that cannot be read is not a reason
+/// to refuse the revocation: the serial orders the record, and the timestamp is only context.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 fn usage() -> String {
     [
         "synkty — local-first notes and file sync",
@@ -203,7 +212,7 @@ fn usage() -> String {
         "  synkty identity show          print the device id and public key",
         "  synkty devices                list devices trusted by this one",
         "  synkty devices add <id> <name>  trust a device after comparing fingerprints",
-        "  synkty devices revoke <id>    stop trusting a device, and record it",
+        "  synkty devices revoke <id>    stop trusting a device, and write the signed record",
         "  synkty grant show <file>      print the rights a grant file carries",
         "  synkty help                   print this list",
         "",
@@ -317,11 +326,31 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             }
             let signed = SignedRevocations::sign(&key, &list).map_err(|e| e.to_string())?;
             save_revocations(&config, &signed)?;
+            // The delta a peer applies. One record, one serial, one signature: written beside
+            // the snapshot so the operator has an artifact to hand over, and a peer that
+            // applies it refuses this device from its next request on — no new snapshot, no
+            // restart.
+            let record = revocation::RevocationRecord::new(
+                list.serial,
+                pubkey,
+                unix_now(),
+                revocation::reason::RETIRED,
+            )
+            .map_err(|e| e.to_string())?;
+            let signed_record = revocation::SignedRevocationRecord::sign(&key, &record)
+                .map_err(|e| e.to_string())?;
+            let record_path = config.dir.join(format!("revocation-{}.rec", list.serial));
+            fs::write(
+                &record_path,
+                signed_record.encode().map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
             println!(
                 "revoked {} (revocation serial {})",
                 parsed.display(),
                 list.serial
             );
+            println!("record  {}", record_path.display());
             Ok(ExitCode::SUCCESS)
         }
         ["grant", "show", path] => {

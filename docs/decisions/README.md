@@ -52,3 +52,4 @@ Each with the reason it lost. This is the part that stops the same debate from r
 | [0004](0004-canonical-paths.md) | A path that is not canonical is refused, not repaired | accepted | 2026-12-06 |
 | [0005](0005-sorted-vector-clocks.md) | A vector clock is refused, not sorted | accepted | 2026-12-06 |
 | [0006](0006-secrets-never-formatted.md) | A secret is never formatted | proposed | 2026-12-06 |
+| [0007](0007-revocation-records.md) | A revocation is a signed record per target, beside the snapshot | proposed | 2026-12-05 |
