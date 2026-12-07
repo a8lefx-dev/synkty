@@ -25,9 +25,14 @@ byte 0 → bits 19..12, byte 1 → 11..4, low nibble of byte 2 → 3..0, top nib
 
 Nothing else moves: no vector is regenerated, no device id changes, no stored record re-encodes.
 
+A second defect fell out of the same review: §1.2's worked example, `7F3K-2QX9-M4TB-8ZRD-1Y6C`, is
+not a valid id under *either* reading — its check group does not match its payload, and the crate
+refuses it with `Checksum`. It was decorative. Every example in the document must now parse, and the
+one in §1.2 is a real id.
+
 ## Consequences
 
-- A spec-only decoder now reproduces `7F3K-2QX9-M4TB-8ZRD-1Y6C`, the id already frozen in §1.9.
+- A spec-only decoder now reproduces `RTND-J104-0Y6X-YFTW-TX6K`, the id already frozen in §1.9.
 - The document and the code agree on bit order for the first time; a future reader cannot re-derive
   the wrong answer from the text.
 - Cost: the protocol now carries a formula where it previously carried a phrase. That is the trade

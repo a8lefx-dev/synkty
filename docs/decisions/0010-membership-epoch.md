@@ -29,6 +29,21 @@ one held for that pair, strict decoding, and role within the three defined value
 Different bytes at the same epoch are an equivocation: the record is refused, the one already held is
 kept, and the caller is told the pair has forked so an owner can issue `epoch + 1`.
 
+**Genesis is a self-grant, admitted only into an empty set.** The first owner has nobody to sign for
+them. The first record is `granted_by == device_id`, `role = 0x01`, `epoch = 1`, and it is admitted
+only while the local set holds nothing at all for that vault — so two "first" records cannot both
+land, and a late arrival cannot claim to have founded a vault that already exists. A vault-creation
+object was the alternative; it does not exist in v1 and inventing one to carry a single flag is a
+larger change than the rule it replaces.
+
+**`epoch >= 1`; `0` is refused.** Not a wildcard, not "first". The same convention as an unknown
+role: a value that means nothing is an error, not a default.
+
+**The role is a ceiling on grants, not a substitute for them.** §1.5 makes a `Grant` the
+allow-condition for an operation; this record says what the device may do at all. Both must permit.
+Stated here because the two sections previously each sounded like the only rule, and a reader could
+implement either and believe they had read the document.
+
 **`vault_id` is 16 bytes, chosen at random when the vault is created, and recorded here.**
 Uniform with `Grant`, which is already frozen at 16 and whose vectors exist. 128 random bits give a
 collision probability no one will ever reach for a value drawn once per vault by its owner, and the
@@ -39,6 +54,10 @@ buy nothing.
 
 - Two owners can grant the same device concurrently without either silently overwriting the other:
   the fork is visible instead of resolved by arrival order.
+- A record that names a grantor who did not sign it is refused: the envelope's `signer` must equal
+  `granted_by`, so "who signed" and "who is claimed" cannot diverge.
+- Identity for the same-epoch test is over the transmitted envelope bytes, because a payload-level
+  comparison would accept two encodings of one record — the second accepted encoding §1.3 forbids.
 - The cost is that a fork needs a human or an owner to repair with `epoch + 1`; there is no automatic
   convergence. That is deliberate — automatic convergence here means picking a role nobody asked for.
 - Epoch is not a vault-wide clock. Two devices' membership epochs are unrelated numbers, so no code

@@ -37,7 +37,7 @@ redaction that depends on the author remembering is not a redaction. The signing
 payload = BLAKE3("synkty/device-id/v1" || pubkey)[0..10]          // 80 bits
 check   = BLAKE3("synkty/device-id-check/v1" || payload)[0..3]     // low 20 bits used
 display = base32crockford(payload) || base32crockford20(check)   // 16 + 4 symbols
-printed = 5 groups of 4 separated by '-', e.g. 7F3K-2QX9-M4TB-8ZRD-1Y6C
+printed = 5 groups of 4 separated by '-', e.g. RTND-J104-0Y6X-YFTW-TX6K   (a real id, §1.9)
 ```
 
 The 20-bit check group is the **low** 20 bits of the three check bytes, in order:
@@ -62,6 +62,9 @@ is corrected here. The check group is never transmitted: a decoder derives it fr
   is a rejection — ids are never "repaired".
 - The alphabet is Crockford base32 (`0-9 A-Z` without `I L O U`), chosen so nothing is
   confusable with `1`, `0`, and nothing spells a rude word.
+- The example is a real id, not a shape. An earlier draft printed `7F3K-2QX9-M4TB-8ZRD-1Y6C`,
+  whose check group does not match its payload: every conforming decoder rejects it (`Checksum`),
+  so it taught readers to produce ids that cannot exist. Any example in this document must parse.
 
 ### 1.3 Canonical encoding and the signed envelope
 
@@ -71,7 +74,8 @@ declaration order, no maps, no floats; the envelope is postcard too.
 ```
 Signed {
   version:   u8 = 1,        // envelope format version
-  kind:      u8,            // 0x01 record, 0x02 grant, 0x03 revocation, 0x04 membership (reserved)
+  kind:      u8,            // 0x01 record, 0x02 grant, 0x03 revocation, 0x04 membership,
+                            // 0x05 revocation record (§1.6)
   suite:     u8 = 0x01,     // Ed25519 over the domain-prefixed bytes below
   payload:   bytes,         // canonical postcard of the object; no version/kind inside
   signer:    [u8; 10],      // the signer's device-id payload
@@ -301,26 +305,48 @@ Membership {            // payload; version and kind come from the envelope
 Kind `0x04`, signed by the grantor's device key, verified before use. `vault_id` is 16 bytes,
 matching the `Grant` of §1.5 — one size everywhere (ADR 0010).
 
+**Genesis.** A vault's first owner has nobody to sign for them, so the first record is
+self-granted: `granted_by == device_id`, `role = 0x01`, `epoch = 1`. It is admitted only while the
+local set holds no membership record at all for that `vault_id`, and refused once any record
+exists — the empty-set rule is what makes a first record unspoofable. There is no vault-creation
+object in v1 to look for; this record is the vault's beginning.
+
+**Epoch floor.** `epoch >= 1`, always. `0` is neither "first" nor a wildcard: a record claiming 0 is
+refused exactly as an unknown role is.
+
 A membership record is admitted only if all of these hold:
 
-1. **The signature verifies** against the device key inside `granted_by`'s `DeviceRecord`, and that
-   record is the one already trusted for that id.
-2. **The grantor is an owner.** `granted_by` must hold `0x01` in the local view at the moment of
-   admission. A reader cannot mint a writer; a writer cannot mint anything.
+1. **The signature verifies** against the device key inside `granted_by`'s `DeviceRecord`, that
+   record is the one already trusted for that id, **and the envelope's `signer` field equals
+   `granted_by`**. §1.3 forces verification against `signer`; requiring the two to match means a
+   record cannot name a grantor who did not sign it.
+2. **The grantor owns this vault.** `granted_by` must hold `0x01` **for the same `vault_id`** in the
+   local view at admission; an owner of vault A grants nothing in vault B. A reader cannot mint a
+   writer; a writer cannot mint anything. If the grantor's own record has not arrived, the record is
+   refused, not queued — the caller re-delivers the same bytes once the dependency is present, and
+   then they apply. Admission is a function of the set held, never of arrival order.
 3. **The epoch advances.** `epoch` is **per `(vault_id, device_id)`**, not a vault-wide counter, and
    it must be strictly greater than the epoch already held for that pair. This is C-02's lesson
    applied to membership: one issuer's sequence must not be able to block or rewind another's. A
    stale record (lower epoch) is refused, never applied.
-4. **A same-epoch record must be byte-identical.** Equal epoch with identical bytes is an idempotent
-   re-delivery and is accepted once. Equal epoch with *different* bytes is two records claiming the
-   same slot — an equivocation. It is refused, the record already held is kept, and the caller is
-   told: the pair has forked and an owner must issue `epoch + 1` (ADR 0010).
+4. **A same-epoch record must be byte-identical.** Identity is over the **transmitted envelope
+   bytes**, not the decoded payload: two encodings of the same fields would be a second accepted
+   encoding, which §1.3 exists to forbid. Equal bytes are an idempotent re-delivery, accepted once.
+   Different bytes at one epoch are two records claiming one slot — an equivocation. The arriving
+   record is refused, the held one kept, and the caller told: the pair has forked and an owner must
+   issue `epoch + 1` (ADR 0010). `issued_at` orders nothing, exactly as `revoked_at` does in §1.6 —
+   a later timestamp at the same epoch is a fork, not a retry. The fork report carries both
+   candidates as full signed records, so the divergence can be shown to a third party rather than
+   asserted.
 5. **Strict decoding.** Unknown `version`, unknown `kind`, a `role` other than `0x01`/`0x02`/`0x03`,
    trailing bytes, or a body longer than the frame allows (§1.8) are decode errors. `0x00` is "not
    stated" and is not a role.
-6. **Role decides operations.** `owner` may read, write and administer; `writer` may read and write;
-   `reader` may read. Administration is exactly: issuing membership, revoking, rotating the vault
-   key, and repairing the trust file. The matrix lives in one function in the implementation
+6. **Role decides operations, and bounds grants.** `owner` may read, write and administer;
+   `writer` may read and write; `reader` may read. Administration is exactly: issuing membership,
+   revoking, rotating the vault key, and repairing the trust file. An operation is permitted only if
+   **both** the role and the `Grant` (§1.5) allow it: a `reader` holding a grant with `write` set
+   still cannot write. Where §1.5 says a grant is the allow-condition, this rule is its other half —
+   the grant narrows, the role bounds. The matrix lives in one function in the implementation
    (checklist 0.1.0-19) so a call site cannot grow its own opinion.
 
 What a membership record does **not** do:
