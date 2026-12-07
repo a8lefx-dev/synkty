@@ -305,6 +305,13 @@ Membership {            // payload; version and kind come from the envelope
 Kind `0x04`, signed by the grantor's device key, verified before use. `vault_id` is 16 bytes,
 matching the `Grant` of §1.5 — one size everywhere (ADR 0010).
 
+**The payload length varies.** The fields above are the shape, not a layout of fixed width: `epoch`
+and `issued_at` are postcard varints, so the payload is 87 bytes for the vector in §1.9
+(16 + 32 + 1 + 1 + 32 + 5) and a different length for a larger epoch or a negative `issued_at`. A
+decoder reads the length prefix (§1.3) and checks the fields against what that prefix promises; no
+implementation may assume 87, 98, or any other constant, and no checker may compare a payload length
+to a number it remembered.
+
 **Both device fields are 32-byte public keys, not display ids.** A membership binds an access right
 to a key, exactly as `Grant.subject_pubkey` ([32], §1.5) and a revocation's `target` ([32], §1.6) do,
 and as a wrapped key's recipient will ([32], ADR 0011). Naming a device by its 10-byte id would make
@@ -318,6 +325,14 @@ self-granted: `granted_by == member`, `role = 0x01`, `epoch = 1`. It is admitted
 local set holds no membership record at all for that `vault_id`, and refused once any record
 exists — the empty-set rule is what makes a first record unspoofable. There is no vault-creation
 object in v1 to look for; this record is the vault's beginning.
+
+Genesis is the **one** admission that rule 2 does not have to satisfy, and it is not an exception to
+it so much as the state before it can apply: at that moment the grantor holds nothing, so read
+literally rule 2 would refuse every vault's first record and no vault could ever exist. Rule 2
+governs every record after it — a second owner, the first writer, every later grant — so an empty set
+admits exactly one self-grant, and everything thereafter needs a grantor who already owns the vault.
+Pairing (§1.7) is not a precondition either: a device founds a vault before it has paired with
+anyone, and pairing later adds transport, not rights.
 
 **Epoch floor.** `epoch >= 1`, always. `0` is neither "first" nor a wildcard: a record claiming 0 is
 refused exactly as an unknown role is.
@@ -350,13 +365,30 @@ A membership record is admitted only if all of these hold:
 5. **Strict decoding.** Unknown `version`, unknown `kind`, a `role` other than `0x01`/`0x02`/`0x03`,
    trailing bytes, or a body longer than the frame allows (§1.8) are decode errors. `0x00` is "not
    stated" and is not a role.
-6. **Role decides operations, and bounds grants.** `owner` may read, write and administer;
-   `writer` may read and write; `reader` may read. Administration is exactly: issuing membership,
-   revoking, rotating the vault key, and repairing the trust file. An operation is permitted only if
-   **both** the role and the `Grant` (§1.5) allow it: a `reader` holding a grant with `write` set
-   still cannot write. Where §1.5 says a grant is the allow-condition, this rule is its other half —
-   the grant narrows, the role bounds. The matrix lives in one function in the implementation
-   (checklist 0.1.0-19) so a call site cannot grow its own opinion.
+6. **Role decides operations, and bounds grants.** The map is the five op bits of §1.5 and nothing
+   else — `read` `0x01`, `write` `0x02`, `append` `0x04`, `move` `0x08`, `delete` `0x10`:
+
+   | role | `read` | `write` | `append` | `move` | `delete` | administer |
+   |---|---|---|---|---|---|---|
+   | `reader` `0x03` | yes | no | no | no | no | no |
+   | `writer` `0x02` | yes | yes | yes | yes | yes | no |
+   | `owner` `0x01` | yes | yes | yes | yes | yes | yes |
+
+   "Write" in §1.5's prose means the bit `0x02`; it does not stand in for the write class. A `writer`
+   may `append`, `move` and `delete` because those are the same class of change as writing a file,
+   and this sentence is the one that says so — without it, two conforming readers disagree about
+   whether a writer may append.
+
+   **`administer` is not a bit.** There is no `Grant.ops` value for it and a grant can never confer
+   it: administration is membership, revocation, vault-key rotation, and trust-file repair, and it
+   comes from `role = 0x01` alone. A grant carrying a bit no one defined is refused at decode (§1.5),
+   so the omission is enforced rather than conventional.
+
+   An operation is permitted only if **both** the role and the `Grant` (§1.5) allow it: a `reader`
+   holding a grant with `write` set still cannot write. Where §1.5 says a grant is the
+   allow-condition, this rule is its other half — the grant narrows, the role bounds. The matrix
+   lives in one function in the implementation (checklist 0.1.0-19) so a call site cannot grow its
+   own opinion.
 
 What a membership record does **not** do:
 
