@@ -11,18 +11,18 @@
 # one of these paths.
 
 # Normative byte formats and the frozen §1 identity vectors.
-/docs/protocol.md                          @a8le
-/crates/synkty-identity/tests/vectors/     @a8le
+/docs/protocol.md                          @a8lefx-dev
+/crates/synkty-identity/tests/vectors/     @a8lefx-dev
 
 # Vector manifests decide what the corpus asserts; regenerating one is a decision, not a build step.
-MANIFEST.tsv                               @a8le
+MANIFEST.tsv                               @a8lefx-dev
 
 # One ADR per decision someone could have chosen differently. Accepted ones are history.
-/docs/decisions/                           @a8le
+/docs/decisions/                           @a8lefx-dev
 
 # The licence and the docs licence are the terms the whole repository ships under.
-/LICENSE                                   @a8le
-/LICENSE-docs                              @a8le
+/LICENSE                                   @a8lefx-dev
+/LICENSE-docs                              @a8lefx-dev
 
 # The gate itself: CI, issue templates and this file. Editing the gate is not a normal change.
-/.github/                                  @a8le
+/.github/                                  @a8lefx-dev
