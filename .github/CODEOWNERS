@@ -1,0 +1,28 @@
+# Code owners — the irreversible surfaces.
+#
+# Everything not listed here is reversible: code with tests, docs, branch tidies, reverts. Those
+# land on the required `test` check plus a review artifact, and `git revert` undoes any of them.
+#
+# The paths below cannot be undone by a revert: protocol bytes go on the wire, frozen vectors pin
+# what every implementation must produce, an accepted ADR is a decision someone relied on, and the
+# licence and the CI definition are promises to everyone who reads the repo.
+#
+# A code-owner approval here is the owner's. No agent approves a pull request, and no agent merges
+# one of these paths.
+
+# Normative byte formats and the frozen §1 identity vectors.
+/docs/protocol.md                          @a8le
+/crates/synkty-identity/tests/vectors/     @a8le
+
+# Vector manifests decide what the corpus asserts; regenerating one is a decision, not a build step.
+MANIFEST.tsv                               @a8le
+
+# One ADR per decision someone could have chosen differently. Accepted ones are history.
+/docs/decisions/                           @a8le
+
+# The licence and the docs licence are the terms the whole repository ships under.
+/LICENSE                                   @a8le
+/LICENSE-docs                              @a8le
+
+# The gate itself: CI, issue templates and this file. Editing the gate is not a normal change.
+/.github/                                  @a8le
