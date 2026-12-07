@@ -15,7 +15,7 @@
 //! The decision and what it costs are recorded in
 //! `docs/decisions/0007-revocation-records.md`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -128,11 +128,17 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// What a running peer knows about revocations: the last serial it has applied, and the keys
-/// it will not serve. Seeded once from a snapshot, then advanced one record per exchange.
+/// What a running peer knows about revocations: for each issuer, the last serial it has applied
+/// from that issuer, and the keys it will not serve.
+///
+/// The serial is **per issuer**, not one sequence shared by everyone. Two owners keep two
+/// independent counters; a peer that has applied issuer A's third record must still accept issuer
+/// B's first, or B could never revoke anything until it caught up with A. Before this was scoped,
+/// the second issuer's first record was refused as stale and the device it named stayed served
+/// (finding C-02, S1).
 #[derive(Debug, Clone, Default)]
 pub struct RevocationSet {
-    high_water: u64,
+    high_water: BTreeMap<[u8; 32], u64>,
     targets: BTreeSet<[u8; 32]>,
 }
 
@@ -152,19 +158,20 @@ impl RevocationSet {
         }
         let list = snapshot.payload()?;
         let mut set = Self::new();
-        set.high_water = list.serial;
+        // The snapshot is signed by one issuer, so it advances that issuer's sequence only.
+        set.high_water.insert(*issuer, list.serial);
         set.targets.extend(list.revoked.iter().copied());
         Ok(set)
     }
 
-    /// The last serial applied. `0` means no snapshot and no record yet.
-    pub fn high_water(&self) -> u64 {
-        self.high_water
+    /// The last serial applied **from this issuer**. `0` means nothing from it yet.
+    pub fn high_water(&self, issuer: &[u8; 32]) -> u64 {
+        self.high_water.get(issuer).copied().unwrap_or(0)
     }
 
-    /// The serial this peer expects next.
-    pub fn next_serial(&self) -> u64 {
-        self.high_water.saturating_add(1)
+    /// The serial this peer expects next from this issuer.
+    pub fn next_serial(&self, issuer: &[u8; 32]) -> u64 {
+        self.high_water(issuer).saturating_add(1)
     }
 
     pub fn len(&self) -> usize {
@@ -201,20 +208,21 @@ impl RevocationSet {
             return Err(RecordError::Signature);
         }
         let decoded = record.payload()?;
-        if decoded.serial <= self.high_water {
+        let seen = self.high_water(issuer);
+        if decoded.serial <= seen {
             return Err(RecordError::RevocationStale {
                 serial: decoded.serial,
-                high_water: self.high_water,
+                high_water: seen,
             });
         }
-        let expected = self.next_serial();
+        let expected = self.next_serial(issuer);
         if decoded.serial != expected {
             return Err(RecordError::RevocationGap {
                 serial: decoded.serial,
                 expected,
             });
         }
-        self.high_water = decoded.serial;
+        self.high_water.insert(*issuer, decoded.serial);
         self.targets.insert(decoded.target);
         Ok(decoded)
     }
@@ -303,7 +311,7 @@ mod tests {
             .exchange(&record.encode().expect("encode"), &owner().pubkey())
             .expect("a well-formed next record is applied");
         assert_eq!(applied.target, peer_device.pubkey());
-        assert_eq!(peer.high_water(), 1);
+        assert_eq!(peer.high_water(&owner().pubkey()), 1);
 
         // The very next request from that device is refused — same peer, no restart, no
         // second delivery.
@@ -331,7 +339,7 @@ mod tests {
             !peer.is_revoked(&target),
             "a refused record applied its target"
         );
-        assert_eq!(peer.high_water(), 0);
+        assert_eq!(peer.high_water(&owner().pubkey()), 0);
 
         let first = signed_record(1, target);
         peer.accept(&first, &owner().pubkey())
@@ -367,7 +375,7 @@ mod tests {
             })
         );
         assert!(!peer.is_revoked(&later));
-        assert_eq!(peer.high_water(), 1);
+        assert_eq!(peer.high_water(&owner().pubkey()), 1);
 
         // The snapshot route recovers: seeding from the list moves the high-water to the
         // snapshot's serial, and the next contiguous record then applies.
@@ -377,7 +385,7 @@ mod tests {
         let snapshot = SignedRevocations::sign(&owner(), &list).expect("snapshot");
         let mut recovered = RevocationSet::from_signed(&snapshot, &owner().pubkey()).expect("seed");
         assert!(recovered.is_revoked(&missed) && recovered.is_revoked(&later));
-        assert_eq!(recovered.high_water(), 3);
+        assert_eq!(recovered.high_water(&owner().pubkey()), 3);
         recovered
             .accept(&signed_record(4, device(8).pubkey()), &owner().pubkey())
             .expect("the sequence continues after a snapshot");
@@ -395,7 +403,7 @@ mod tests {
             Some(RecordError::Signature)
         );
         assert!(!peer.is_revoked(&target));
-        assert_eq!(peer.high_water(), 0);
+        assert_eq!(peer.high_water(&owner().pubkey()), 0);
     }
 
     #[test]
@@ -433,7 +441,10 @@ mod tests {
             from_snapshot.is_revoked(&target),
             from_record.is_revoked(&target)
         );
-        assert_eq!(from_snapshot.high_water(), from_record.high_water());
+        assert_eq!(
+            from_snapshot.high_water(&owner().pubkey()),
+            from_record.high_water(&owner().pubkey())
+        );
         assert_eq!(
             from_snapshot.admit(&target).err(),
             from_record.admit(&target).err()
@@ -459,5 +470,82 @@ mod tests {
             SignedRevocationRecord::decode(&signed_grant.encode().expect("encode")).is_err(),
             "a grant must not decode as a revocation record"
         );
+    }
+
+    #[test]
+    fn two_issuers_keep_separate_sequences() {
+        // C-02. A peer that is up to date with issuer A must still accept issuer B's first
+        // record, and B's revocation must take effect. Before the sequence was per issuer,
+        // B/1 came back Stale { serial: 1, high_water: 3 } and B's target stayed served.
+        let a = owner();
+        let b = device(12);
+        let named_by_b = device(13).pubkey();
+
+        let mut peer = RevocationSet::new();
+        for serial in 1..=3u64 {
+            let target = device(20 + serial as u8).pubkey();
+            let rec = RevocationRecord::new(serial, target, 1_700_000_100, reason::RETIRED)
+                .expect("shape");
+            let signed = SignedRevocationRecord::sign(&a, &rec).expect("sign");
+            peer.accept(&signed, &a.pubkey()).expect("A's sequence");
+        }
+        assert_eq!(peer.high_water(&a.pubkey()), 3);
+        assert_eq!(peer.high_water(&b.pubkey()), 0, "B has issued nothing yet");
+
+        let first_from_b =
+            RevocationRecord::new(1, named_by_b, 1_700_000_200, reason::LOST).expect("shape");
+        let signed_b = SignedRevocationRecord::sign(&b, &first_from_b).expect("sign");
+        peer.accept(&signed_b, &b.pubkey())
+            .expect("B's first record is not a gap because A is at 3");
+
+        assert!(
+            peer.is_revoked(&named_by_b),
+            "B's revocation must take effect"
+        );
+        assert_eq!(peer.admit(&named_by_b), Err(Refusal::Revoked));
+        assert_eq!(peer.high_water(&b.pubkey()), 1);
+        assert_eq!(peer.high_water(&a.pubkey()), 3, "A's progress is untouched");
+    }
+
+    #[test]
+    fn a_stale_serial_is_judged_against_its_own_issuer() {
+        // The same serial number means different things to different issuers, so staleness is
+        // a per-issuer question: A's replay is stale against A, and says nothing about B.
+        let a = owner();
+        let b = device(14);
+        let mut peer = RevocationSet::new();
+
+        let a1 = SignedRevocationRecord::sign(
+            &a,
+            &RevocationRecord::new(1, device(21).pubkey(), 1_700_000_100, reason::RETIRED)
+                .expect("shape"),
+        )
+        .expect("sign");
+        peer.accept(&a1, &a.pubkey()).expect("A/1");
+
+        let a1_again = SignedRevocationRecord::sign(
+            &a,
+            &RevocationRecord::new(1, device(22).pubkey(), 1_700_000_100, reason::RETIRED)
+                .expect("shape"),
+        )
+        .expect("sign");
+        assert_eq!(
+            peer.accept(&a1_again, &a.pubkey()).err(),
+            Some(RecordError::RevocationStale {
+                serial: 1,
+                high_water: 1
+            }),
+            "A/1 twice is stale against A's own high-water"
+        );
+
+        let b1 = SignedRevocationRecord::sign(
+            &b,
+            &RevocationRecord::new(1, device(23).pubkey(), 1_700_000_100, reason::RETIRED)
+                .expect("shape"),
+        )
+        .expect("sign");
+        peer.accept(&b1, &b.pubkey())
+            .expect("B/1 is not stale: B has applied nothing");
+        assert_eq!(peer.high_water(&b.pubkey()), 1);
     }
 }

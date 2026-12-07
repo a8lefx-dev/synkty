@@ -128,7 +128,7 @@ fn a_revocation_record_reaches_a_peer_in_one_exchange() {
         .expect("the record verifies and applies");
     assert_eq!(applied.target, paired.pubkey());
     assert_eq!(applied.reason, revocation::reason::RETIRED);
-    assert_eq!(peer.high_water(), 1);
+    assert_eq!(peer.high_water(&owner.pubkey()), 1);
     assert_eq!(
         peer.admit(&paired.pubkey()),
         Err(Refusal::Revoked),
@@ -145,7 +145,10 @@ fn a_revocation_record_reaches_a_peer_in_one_exchange() {
         seeded.is_revoked(&paired.pubkey()),
         peer.is_revoked(&paired.pubkey())
     );
-    assert_eq!(seeded.high_water(), peer.high_water());
+    assert_eq!(
+        seeded.high_water(&owner.pubkey()),
+        peer.high_water(&owner.pubkey())
+    );
 
     // Locally the device is no longer trusted either: `devices revoke` removes its record from
     // the trust file, so the list no longer names it. The durable trace of the revocation is the
