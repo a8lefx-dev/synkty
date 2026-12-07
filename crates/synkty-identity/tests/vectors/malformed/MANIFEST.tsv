@@ -47,3 +47,4 @@ key-zero-epoch	encryption-key	EpochZero	key-zero-epoch.bin
 id-wrong-length	device-id	Length	id-wrong-length.bin
 id-bad-symbol	device-id	Symbol('U')	id-bad-symbol.bin
 id-bad-check-group	device-id	Checksum	id-bad-check-group.bin
+# probe: an owned path with a comment line both parsers skip
