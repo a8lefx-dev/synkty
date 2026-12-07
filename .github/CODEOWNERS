@@ -26,3 +26,5 @@ MANIFEST.tsv                               @a8le
 
 # The gate itself: CI, issue templates and this file. Editing the gate is not a normal change.
 /.github/                                  @a8le
+
+# probe: code-owner gate A/B check. This branch is deleted after the read-back.
