@@ -1,0 +1,69 @@
+# 0010 — Membership is per (vault, device) at an epoch, and a same-epoch fork is refused
+
+- **Status:** proposed
+- **Date:** 2026-12-07
+- **Supersedes:** none
+- **Touches:** `docs/protocol.md` §1.11 (new), `KIND_MEMBERSHIP = 0x04`, the role matrix, key wrapping
+
+## Context
+
+0.1.0-18 asks for a signed membership record and says nothing about how one version of it beats
+another. Three facts force the choice:
+
+1. **More than one owner exists.** Any owner may grant. Two of them can grant the same device while
+   out of contact, and both records will reach a third device.
+2. **C-02 already showed what a global counter costs.** Revocation serials were a single sequence,
+   so one issuer's progress refused another issuer's first record; a revoked device stayed revoked
+   from the second issuer's point of view. The fix is per-issuer state, and the lesson generalises:
+   state that two independent writers share must be scoped to the writer or be prepared to fork.
+3. **`vault_id` had no size for membership.** `Grant` (§1.5) froze `[u8; 16]`; the draft plan for
+   membership assumed 32.
+
+## Decision
+
+**One record per `(vault_id, device_id)`, carrying a `u64` epoch that must strictly increase.**
+Admission requires: valid signature, grantor holds `owner` in the local view, epoch greater than the
+one held for that pair, strict decoding, and role within the three defined values.
+
+**A same-epoch record must be byte-identical.** Identical bytes are an idempotent re-delivery.
+Different bytes at the same epoch are an equivocation: the record is refused, the one already held is
+kept, and the caller is told the pair has forked so an owner can issue `epoch + 1`.
+
+**`vault_id` is 16 bytes, chosen at random when the vault is created, and recorded here.**
+Uniform with `Grant`, which is already frozen at 16 and whose vectors exist. 128 random bits give a
+collision probability no one will ever reach for a value drawn once per vault by its owner, and the
+id is compared, never brute-forced. A 32-byte id would have meant re-cutting every grant vector to
+buy nothing.
+
+## Consequences
+
+- Two owners can grant the same device concurrently without either silently overwriting the other:
+  the fork is visible instead of resolved by arrival order.
+- The cost is that a fork needs a human or an owner to repair with `epoch + 1`; there is no automatic
+  convergence. That is deliberate — automatic convergence here means picking a role nobody asked for.
+- Epoch is not a vault-wide clock. Two devices' membership epochs are unrelated numbers, so no code
+  may compare them across devices.
+- 16-byte `vault_id` keeps `Grant` and `Membership` on one size; the wrap record (ADR 0011) inherits
+  it.
+- Nothing here constrains M0, which has no vault record at all (§1.5).
+
+## Enforcement
+
+- The decoder refuses unknown `version`, unknown `kind`, `role` outside `0x01..=0x03`, and trailing
+  bytes; the tests in `crates/synkty-identity` carry one case per clause.
+- The epoch rule is enforced at `admit()`, the only place a record enters the set — not at call
+  sites, for the same reason the role matrix lives in `permits()`.
+- If the same-epoch check is ever weakened to "last writer wins", the failure is silent and looks
+  like normal operation: a device quietly loses write access. The test that refuses a divergent
+  same-epoch record is the only thing standing between this design and that outcome.
+
+## Alternatives considered
+
+- **Lowest grantor id wins.** Deterministic and needs no repair step. Rejected: it picks a role
+  silently, hides the fork from everyone, and lets an owner pin a lower role by racing.
+- **Highest role wins.** Rejected: "owner beats writer" makes escalation the resolution rule, which
+  is the wrong default for a permission system.
+- **A vault-wide epoch counter.** Rejected by C-02's lesson: any device that advances the counter
+  blocks every other device's records.
+- **32-byte vault id.** Rejected: it re-cuts frozen grant vectors and the id is drawn once, not
+  searched, so the extra 16 bytes buy no security.

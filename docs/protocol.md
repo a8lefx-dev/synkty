@@ -35,10 +35,23 @@ redaction that depends on the author remembering is not a redaction. The signing
 
 ```
 payload = BLAKE3("synkty/device-id/v1" || pubkey)[0..10]          // 80 bits
-check   = BLAKE3("synkty/device-id-check/v1" || payload)[0..3]     // first 20 bits
+check   = BLAKE3("synkty/device-id-check/v1" || payload)[0..3]     // low 20 bits used
 display = base32crockford(payload) || base32crockford20(check)   // 16 + 4 symbols
 printed = 5 groups of 4 separated by '-', e.g. 7F3K-2QX9-M4TB-8ZRD-1Y6C
 ```
+
+The 20-bit check group is the **low** 20 bits of the three check bytes, in order:
+
+```
+c20 = (check[0] << 12) | (check[1] << 4) | (check[2] & 0x0F)
+```
+
+so byte 0 carries bits 19..12, byte 1 carries 11..4, the low nibble of byte 2 carries 3..0, and the
+top nibble of byte 2 is unused and must be masked off. An earlier draft said "first 20 bits", which
+reads as `(b0<<12) | (b1<<4) | (b2>>4)` — a different bit order that disagrees with the frozen
+vector below and with every printed id. The mask is normative (ADR 0009); the sentence was wrong and
+is corrected here. The check group is never transmitted: a decoder derives it from the payload
+(§1.3), so a peer cannot present a check group that does not belong to the id it sent.
 
 - 80 bits of payload: birthday bound is about 2^40 devices, which is every device that
   will ever run this software.
@@ -269,8 +282,61 @@ These vectors are frozen and asserted in `crates/synkty-identity/src/path.rs`. T
 supplies `log-path-nfc`, `log-path-traversal` and `log-path-oversize` in `docs/log-format.md` §12,
 so the log format does not restate them.
 
----
+### 1.11 Membership and roles
 
+Pairing (§1.7) establishes that two devices can talk. It grants nothing. Membership is a separate,
+signed record naming what a device may do inside one vault, and it is the only thing that does.
+
+```
+Membership {            // payload; version and kind come from the envelope
+  vault_id:    [u8; 16],     // the vault this record applies to
+  device_id:   [u8; 10],     // the member: the id payload, check group derived, never sent
+  role:        u8,           // 0x01 owner, 0x02 writer, 0x03 reader
+  epoch:       u64,          // membership epoch for this (vault_id, device_id) pair
+  granted_by:  [u8; 10],     // the device that issued it; must hold owner (see rule 2)
+  issued_at:   i64,          // seconds since the Unix epoch, UTC
+}
+```
+
+Kind `0x04`, signed by the grantor's device key, verified before use. `vault_id` is 16 bytes,
+matching the `Grant` of §1.5 — one size everywhere (ADR 0010).
+
+A membership record is admitted only if all of these hold:
+
+1. **The signature verifies** against the device key inside `granted_by`'s `DeviceRecord`, and that
+   record is the one already trusted for that id.
+2. **The grantor is an owner.** `granted_by` must hold `0x01` in the local view at the moment of
+   admission. A reader cannot mint a writer; a writer cannot mint anything.
+3. **The epoch advances.** `epoch` is **per `(vault_id, device_id)`**, not a vault-wide counter, and
+   it must be strictly greater than the epoch already held for that pair. This is C-02's lesson
+   applied to membership: one issuer's sequence must not be able to block or rewind another's. A
+   stale record (lower epoch) is refused, never applied.
+4. **A same-epoch record must be byte-identical.** Equal epoch with identical bytes is an idempotent
+   re-delivery and is accepted once. Equal epoch with *different* bytes is two records claiming the
+   same slot — an equivocation. It is refused, the record already held is kept, and the caller is
+   told: the pair has forked and an owner must issue `epoch + 1` (ADR 0010).
+5. **Strict decoding.** Unknown `version`, unknown `kind`, a `role` other than `0x01`/`0x02`/`0x03`,
+   trailing bytes, or a body longer than the frame allows (§1.8) are decode errors. `0x00` is "not
+   stated" and is not a role.
+6. **Role decides operations.** `owner` may read, write and administer; `writer` may read and write;
+   `reader` may read. Administration is exactly: issuing membership, revoking, rotating the vault
+   key, and repairing the trust file. The matrix lives in one function in the implementation
+   (checklist 0.1.0-19) so a call site cannot grow its own opinion.
+
+What a membership record does **not** do:
+
+- It does not carry the vault key. Key wrapping is a separate object, tied to the membership epoch,
+  specified when it lands (ADR 0011) — a member with a record but no wrap can read nothing.
+- It does not make the device trusted for transport. Pairing does that, and pairing alone still
+  reads, writes and administers nothing (checklist 0.1.0-17).
+- It does not exist in M0's vault semantics. In M0 `vault_id` is a label that two sides must agree
+  on and nothing more (§1.5); the record above is the M1 object that gives the label meaning.
+
+Multiple owners are allowed. Any owner may grant; two owners granting the same device the same epoch
+is the equivocation of rule 4, not a vote — there is no quorum, no "highest role wins", and no
+silent tie-break, because each of those hides a fork instead of reporting it.
+
+---
 
 ## 2. Sync (M1, not yet specified)
 
