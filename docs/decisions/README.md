@@ -53,3 +53,5 @@ Each with the reason it lost. This is the part that stops the same debate from r
 | [0005](0005-sorted-vector-clocks.md) | A vector clock is refused, not sorted | accepted | 2026-12-06 |
 | [0006](0006-secrets-never-formatted.md) | A secret is never formatted | accepted | 2026-12-06 |
 | [0007](0007-revocation-records.md) | A revocation is a signed record per target, beside the snapshot | accepted | 2026-12-05 |
+| [0009](0009-device-id-check-bits.md) | The device-id check group is the low 20 bits | proposed | 2026-12-07 |
+| [0010](0010-membership-epoch.md) | Membership is per (vault, device) at an epoch; a same-epoch fork is refused | proposed | 2026-12-07 |
