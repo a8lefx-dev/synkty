@@ -224,3 +224,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+# probe: owned by /crates/synkty-identity/tests/vectors/
