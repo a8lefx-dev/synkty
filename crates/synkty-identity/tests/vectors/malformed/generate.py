@@ -15,13 +15,19 @@ produce byte-identical files, which `git status` will show as nothing.
 
 MANIFEST.tsv columns, tab separated:
 
-    id       target               expected (Debug prefix)   file
+    id       target               expected (Debug rendering)   class          file
 
-`target` picks the decoder; `expected` is the *prefix* of the error's `Debug` rendering that the
-test must match. A prefix rather than the whole string, because `postcard`'s own message text
-(`Decode("Hit the end of buffer…")`) is a dependency's wording and may change on an upgrade, while
-the variant and the values this repository chose — `EnvelopeVersion(2)`, `TrailingBytes(1)`,
-`Path(DotDotSegment)` — are ours and must not drift.
+`target` picks the decoder; `expected` is the **whole** `Debug` rendering of the error the crate
+returns, recorded as evidence of what this implementation does.
+
+`class` is the part a second implementation must match, and it is deliberately narrower than
+`expected`: a rule name from `docs/protocol.md`, one per assertion. It exists because a corpus that
+accepted "some decode error" would pass a decoder that refused everything for the wrong reason —
+ten of the original forty-seven rows said only `Decode(`, which any truncation, bad varint or stray
+byte satisfies. Those ten are now `Header`, `Truncated` and `Trailing`, so refusing the wrong thing
+fails. `ACCEPTED` is a class too: the bytes are valid and a decoder that rejects them is wrong.
+
+Every row must name a class. There is no default, because a default is how `Decode(` crept in.
 """
 
 import os
@@ -131,90 +137,118 @@ DEV2 = bytes([0x22]) * 10
 CASES = []
 
 
-def case(cid, target, data, expected):
-    CASES.append((cid, target, data, expected))
+def case(cid, target, data, expected, klass):
+    CASES.append((cid, target, data, expected, klass))
 
 
 # Envelope framing, against a complete device record. 11 cases.
-case("env-empty", "device-record", b"", "Decode(")
-case("env-header-only", "device-record", b"\x01\x01\x01", "Decode(")
-case("env-payload-length-without-bytes", "device-record", b"\x01\x01\x01\x54", "Decode(")
-case("env-payload-truncated", "device-record", VALID_RECORD[:3] + b"\x54" + VALID_RECORD[4:44], "Decode(")
-case("env-missing-signer", "device-record", VALID_RECORD[:4 + 84], "Decode(")
-case("env-missing-last-signature-byte", "device-record", VALID_RECORD[:-1], "Decode(")
-case("env-version-2", "device-record", bytes([0x02]) + VALID_RECORD[1:], "EnvelopeVersion(2)")
-case("env-kind-grant-in-record", "device-record", VALID_RECORD[:1] + bytes([GRANT_KIND]) + VALID_RECORD[2:], "KindMismatch { expected: 1, got: 2 }")
-case("env-kind-zero", "device-record", VALID_RECORD[:1] + bytes([0x00]) + VALID_RECORD[2:], "KindMismatch { expected: 1, got: 0 }")
-case("env-suite-2", "device-record", VALID_RECORD[:2] + bytes([0x02]) + VALID_RECORD[3:], "Suite(2)")
-case("env-trailing-one-byte", "device-record", VALID_RECORD + b"\x00", "TrailingBytes(1)")
+case("env-empty", "device-record", b"", "Decode(", "Header")
+case("env-header-only", "device-record", b"\x01\x01\x01", "Decode(", "Truncated")
+case("env-payload-length-without-bytes", "device-record", b"\x01\x01\x01\x54", "Decode(", "Truncated")
+case("env-payload-truncated", "device-record", VALID_RECORD[:3] + b"\x54" + VALID_RECORD[4:44], "Decode(", "Truncated")
+case("env-missing-signer", "device-record", VALID_RECORD[:4 + 84], "Decode(", "Truncated")
+case("env-missing-last-signature-byte", "device-record", VALID_RECORD[:-1], "Decode(", "Truncated")
+case("env-version-2", "device-record", bytes([0x02]) + VALID_RECORD[1:], "EnvelopeVersion(2)", "Version")
+case("env-kind-grant-in-record", "device-record", VALID_RECORD[:1] + bytes([GRANT_KIND]) + VALID_RECORD[2:], "KindMismatch { expected: 1, got: 2 }", "Kind")
+case("env-kind-zero", "device-record", VALID_RECORD[:1] + bytes([0x00]) + VALID_RECORD[2:], "KindMismatch { expected: 1, got: 0 }", "Kind")
+case("env-suite-2", "device-record", VALID_RECORD[:2] + bytes([0x02]) + VALID_RECORD[3:], "Suite(2)", "Suite")
+case("env-trailing-one-byte", "device-record", VALID_RECORD + b"\x00", "TrailingBytes(1)", "Trailing")
 
 # Device record payload shape. 7 cases.
-case("record-name-empty", "device-record", envelope(RECORD_KIND, device_record(name="")), "NameLength(0)")
-case("record-name-65-bytes", "device-record", envelope(RECORD_KIND, device_record(name="a" * 65)), "NameLength(65)")
-case("record-name-control", "device-record", envelope(RECORD_KIND, device_record(name="a\tb")), "NameControl")
-case("record-x25519-zero", "device-record", envelope(RECORD_KIND, device_record(x25519=bytes(32))), "BadEncryptionKey")
-case("record-epoch-zero", "device-record", envelope(RECORD_KIND, device_record(epoch=0)), "EpochZero")
-case("record-payload-short", "device-record", envelope(RECORD_KIND, device_record()[:20]), "Decode(")
-case("record-payload-extra-byte", "device-record", envelope(RECORD_KIND, device_record() + b"\x00"), "PayloadTrailing(1)")
+case("record-name-empty", "device-record", envelope(RECORD_KIND, device_record(name="")), "NameLength(0)", "NameEmpty")
+case("record-name-65-bytes", "device-record", envelope(RECORD_KIND, device_record(name="a" * 65)), "NameLength(65)", "NameTooLong")
+case("record-name-control", "device-record", envelope(RECORD_KIND, device_record(name="a\tb")), "NameControl", "NameControl")
+case("record-x25519-zero", "device-record", envelope(RECORD_KIND, device_record(x25519=bytes(32))), "BadEncryptionKey", "X25519Zero")
+case("record-epoch-zero", "device-record", envelope(RECORD_KIND, device_record(epoch=0)), "EpochZero", "EpochZero")
+case("record-payload-short", "device-record", envelope(RECORD_KIND, device_record()[:20]), "Decode(", "Truncated")
+case("record-payload-extra-byte", "device-record", envelope(RECORD_KIND, device_record() + b"\x00"), "PayloadTrailing(1)", "Trailing")
 
 # Grant payload shape: ops, then every path rule that a grant prefix can break, then the subject.
 # 11 cases.
-case("grant-ops-unknown-bit", "grant", envelope(GRANT_KIND, grant(ops=0x20)), "OpsUnknown(32)")
-case("grant-prefix-dotdot", "grant", envelope(GRANT_KIND, grant(prefix="notes/../etc")), "Path(DotDotSegment)")
-case("grant-prefix-absolute", "grant", envelope(GRANT_KIND, grant(prefix="/notes")), "Path(LeadingSeparator)")
-case("grant-prefix-trailing-slash", "grant", envelope(GRANT_KIND, grant(prefix="notes/")), "Path(TrailingSeparator)")
-case("grant-prefix-empty-segment", "grant", envelope(GRANT_KIND, grant(prefix="a//b")), "Path(EmptySegment)")
-case("grant-prefix-nfd", "grant", envelope(GRANT_KIND, grant(prefix="cafe\u0301")), "Path(NotNfc)")
-case("grant-prefix-control", "grant", envelope(GRANT_KIND, grant(prefix="a\x01b")), "Path(Control('\\u{1}'))")
-case("grant-prefix-backslash", "grant", envelope(GRANT_KIND, grant(prefix="a\\b")), "Path(Backslash)")
-case("grant-prefix-drive-letter", "grant", envelope(GRANT_KIND, grant(prefix="C:/notes")), "Path(DriveLetter)")
-case("grant-prefix-component-256", "grant", envelope(GRANT_KIND, grant(prefix="a" * 256)), "Path(ComponentTooLong(256))")
-case("grant-subject-empty", "grant", envelope(GRANT_KIND, grant(subject="")), "NameLength(0)")
+case("grant-ops-unknown-bit", "grant", envelope(GRANT_KIND, grant(ops=0x20)), "OpsUnknown(32)", "Ops")
+case("grant-prefix-dotdot", "grant", envelope(GRANT_KIND, grant(prefix="notes/../etc")), "Path(DotDotSegment)", "PathDotDot")
+case("grant-prefix-absolute", "grant", envelope(GRANT_KIND, grant(prefix="/notes")), "Path(LeadingSeparator)", "PathAbsolute")
+case("grant-prefix-trailing-slash", "grant", envelope(GRANT_KIND, grant(prefix="notes/")), "Path(TrailingSeparator)", "PathTrailingSlash")
+case("grant-prefix-empty-segment", "grant", envelope(GRANT_KIND, grant(prefix="a//b")), "Path(EmptySegment)", "PathEmptySegment")
+case("grant-prefix-nfd", "grant", envelope(GRANT_KIND, grant(prefix="cafe\u0301")), "Path(NotNfc)", "PathNotNfc")
+case("grant-prefix-control", "grant", envelope(GRANT_KIND, grant(prefix="a\x01b")), "Path(Control('\\u{1}'))", "PathControl")
+case("grant-prefix-backslash", "grant", envelope(GRANT_KIND, grant(prefix="a\\b")), "Path(Backslash)", "PathBackslash")
+case("grant-prefix-drive-letter", "grant", envelope(GRANT_KIND, grant(prefix="C:/notes")), "Path(DriveLetter)", "PathDriveLetter")
+case("grant-prefix-component-256", "grant", envelope(GRANT_KIND, grant(prefix="a" * 256)), "Path(ComponentTooLong(256))", "PathComponentTooLong")
+case("grant-subject-empty", "grant", envelope(GRANT_KIND, grant(subject="")), "NameLength(0)", "NameEmpty")
 
 # Revocation list payload, which is where the canonical-order rule lives. 3 cases.
-case("list-unsorted", "revocation-list", envelope(LIST_KIND, revocation_list(keys=(bytes([0x55]) * 32, bytes([0x44]) * 32))), "RevocationsNotCanonical")
-case("list-duplicate", "revocation-list", envelope(LIST_KIND, revocation_list(keys=(bytes([0x44]) * 32, bytes([0x44]) * 32))), "RevocationsNotCanonical")
-case("list-payload-short", "revocation-list", envelope(LIST_KIND, revocation_list()[:10]), "Decode(")
+case("list-unsorted", "revocation-list", envelope(LIST_KIND, revocation_list(keys=(bytes([0x55]) * 32, bytes([0x44]) * 32))), "RevocationsNotCanonical", "RevocationsUnsorted")
+case("list-duplicate", "revocation-list", envelope(LIST_KIND, revocation_list(keys=(bytes([0x44]) * 32, bytes([0x44]) * 32))), "RevocationsNotCanonical", "RevocationsDuplicate")
+case("list-payload-short", "revocation-list", envelope(LIST_KIND, revocation_list()[:10]), "Decode(", "Truncated")
 
 # Per-target revocation record: its own version, its own field ranges. 5 cases.
-case("revrec-version-2", "revocation-record", envelope(REVREC_KIND, revocation_record(version=2)), "RevocationVersion(2)")
-case("revrec-serial-zero", "revocation-record", envelope(REVREC_KIND, revocation_record(serial=0)), "RevocationSerialZero")
-case("revrec-target-zero", "revocation-record", envelope(REVREC_KIND, revocation_record(target=bytes(32))), "RevocationTargetZero")
-case("revrec-reason-unknown", "revocation-record", envelope(REVREC_KIND, revocation_record(reason=0x7F)), "RevocationReason(127)")
-case("revrec-payload-short", "revocation-record", envelope(REVREC_KIND, revocation_record()[:12]), "Decode(")
+case("revrec-version-2", "revocation-record", envelope(REVREC_KIND, revocation_record(version=2)), "RevocationVersion(2)", "Version")
+case("revrec-serial-zero", "revocation-record", envelope(REVREC_KIND, revocation_record(serial=0)), "RevocationSerialZero", "SerialZero")
+case("revrec-target-zero", "revocation-record", envelope(REVREC_KIND, revocation_record(target=bytes(32))), "RevocationTargetZero", "TargetZero")
+case("revrec-reason-unknown", "revocation-record", envelope(REVREC_KIND, revocation_record(reason=0x7F)), "RevocationReason(127)", "Reason")
+case("revrec-payload-short", "revocation-record", envelope(REVREC_KIND, revocation_record()[:12]), "Decode(", "Truncated")
 
 # Vector clocks. The five refusals, plus framing. 5 cases.
-case("clock-epoch-zero", "clock", clock([(DEV, 0, 1)]), "EpochZero { index: 0 }")
-case("clock-zero-device", "clock", clock([(bytes(10), 1, 1)]), "ZeroDevice { index: 0 }")
-case("clock-duplicate", "clock", clock([(DEV, 1, 5), (DEV, 1, 6)]), "Duplicate {")
-case("clock-unsorted", "clock", clock([(DEV2, 1, 1), (DEV, 1, 1)]), "Unsorted { index: 0 }")
-case("clock-trailing-byte", "clock", clock([(DEV, 1, 1)]) + b"\x00", "Decode(")
+case("clock-epoch-zero", "clock", clock([(DEV, 0, 1)]), "EpochZero { index: 0 }", "EpochZero")
+case("clock-zero-device", "clock", clock([(bytes(10), 1, 1)]), "ZeroDevice { index: 0 }", "ZeroDevice")
+case("clock-duplicate", "clock", clock([(DEV, 1, 5), (DEV, 1, 6)]), "Duplicate {", "Duplicate")
+case("clock-unsorted", "clock", clock([(DEV2, 1, 1), (DEV, 1, 1)]), "Unsorted { index: 0 }", "Unsorted")
+case("clock-trailing-byte", "clock", clock([(DEV, 1, 1)]) + b"\x00", "Decode(", "ClockTrailing")
 
 # The encryption key file: exactly 36 bytes, epoch non-zero, secret non-zero. 2 cases.
-case("key-35-bytes", "encryption-key", (1).to_bytes(4, "little") + bytes([0x55]) * 31, "EncryptionKeyLength(35)")
-case("key-zero-epoch", "encryption-key", bytes(4) + bytes([0x55]) * 32, "EpochZero")
+case("key-35-bytes", "encryption-key", (1).to_bytes(4, "little") + bytes([0x55]) * 31, "EncryptionKeyLength(35)", "KeyLength")
+case("key-zero-epoch", "encryption-key", bytes(4) + bytes([0x55]) * 32, "EpochZero", "EpochZero")
 
 # The printed id parser: a typo, a bad symbol, and a wrong length. 3 cases.
-case("id-wrong-length", "device-id", b"7F3K-2QX9", "Length")
-case("id-bad-symbol", "device-id", b"7F3K-2QX9-M4TB-8ZRD-1Y6U", "Symbol('U')")
-case("id-bad-check-group", "device-id", b"RTND-J104-0Y6X-YFTW-TX6J", "Checksum")
+case("id-wrong-length", "device-id", b"7F3K-2QX9", "Length", "IdLength")
+case("id-bad-symbol", "device-id", b"7F3K-2QX9-M4TB-8ZRD-1Y6U", "Symbol('U')", "IdSymbol")
+case("id-bad-check-group", "device-id", b"RTND-J104-0Y6X-YFTW-TX6J", "Checksum", "IdCheck")
+
+
+# --- valid bytes: the other half of the corpus -------------------------------------------------
+# A refusal corpus alone cannot catch a decoder that refuses everything. One valid object per target
+# must decode, so over-rejection is a failing verdict rather than silence.
+
+case("ok-device-record", "device-record", VALID_RECORD, "-", "ACCEPTED")
+case("ok-grant", "grant", envelope(GRANT_KIND, grant()), "-", "ACCEPTED")
+case(
+    "ok-revocation-list",
+    "revocation-list",
+    envelope(LIST_KIND, revocation_list()),
+    "-",
+    "ACCEPTED",
+)
+case(
+    "ok-revocation-record",
+    "revocation-record",
+    envelope(REVREC_KIND, revocation_record()),
+    "-",
+    "ACCEPTED",
+)
+case("ok-clock", "clock", clock([(DEV, 1, 1)]), "-", "ACCEPTED")
+case("ok-encryption-key", "encryption-key", (1).to_bytes(4, "little") + bytes([0x55]) * 32, "-", "ACCEPTED")
+case("ok-device-id", "device-id", b"RTND-J104-0Y6X-YFTW-TX6K", "-", "ACCEPTED")
 
 
 def main() -> None:
-    assert len(CASES) == 47, f"the corpus is 47 cases, this file has {len(CASES)}"
+    assert len(CASES) == 54, f"the corpus is 54 cases, this file has {len(CASES)} (47 refused, 7 accepted)"
     ids = [c[0] for c in CASES]
-    assert len(set(ids)) == 47, "case ids must be unique"
+    assert len(set(ids)) == 54, "case ids must be unique"
+    # No row may assert a whole class of errors by prefix: that is how `Decode(` hid ten cases.
+    assert all(c[4] for c in CASES), "every case needs a class"
 
-    for cid, _target, data, _expected in CASES:
+    for cid, _target, data, _expected, _klass in CASES:
         with open(os.path.join(HERE, f"{cid}.bin"), "wb") as handle:
             handle.write(data)
 
     header = (
-        "# id\ttarget\texpected (Debug prefix)\tfile\n"
+        "# id\ttarget\texpected (Debug rendering)\tclass\tfile\n"
         "# generated by generate.py — edit that, not this\n"
     )
     rows = "".join(
-        f"{cid}\t{target}\t{expected}\t{cid}.bin\n" for cid, target, _data, expected in CASES
+        f"{cid}\t{target}\t{expected}\t{klass}\t{cid}.bin\n"
+        for cid, target, _data, expected, klass in CASES
     )
     with open(os.path.join(HERE, "MANIFEST.tsv"), "w", encoding="utf-8") as handle:
         handle.write(header + rows)

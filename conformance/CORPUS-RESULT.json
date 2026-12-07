@@ -1,14 +1,15 @@
 {
- "corpus_size": 47,
+ "corpus_size": 54,
  "counts": {
-  "MATCH": 42,
-  "UNSUPPORTED": 5
+  "MATCH": 48,
+  "UNSUPPORTED": 6
  },
  "rows": [
   {
    "id": "env-empty",
    "target": "device-record",
    "manifest": "Decode(",
+   "class": "Header",
    "verdict": "MATCH",
    "mine": "UnexpectedEnd",
    "detail": "wanted 1 bytes, 0 left"
@@ -17,6 +18,7 @@
    "id": "env-header-only",
    "target": "device-record",
    "manifest": "Decode(",
+   "class": "Truncated",
    "verdict": "MATCH",
    "mine": "UnexpectedEnd",
    "detail": "wanted 1 bytes, 0 left"
@@ -25,6 +27,7 @@
    "id": "env-payload-length-without-bytes",
    "target": "device-record",
    "manifest": "Decode(",
+   "class": "Truncated",
    "verdict": "MATCH",
    "mine": "UnexpectedEnd",
    "detail": "wanted 84 bytes, 0 left"
@@ -33,6 +36,7 @@
    "id": "env-payload-truncated",
    "target": "device-record",
    "manifest": "Decode(",
+   "class": "Truncated",
    "verdict": "MATCH",
    "mine": "UnexpectedEnd",
    "detail": "wanted 84 bytes, 40 left"
@@ -41,6 +45,7 @@
    "id": "env-missing-signer",
    "target": "device-record",
    "manifest": "Decode(",
+   "class": "Truncated",
    "verdict": "MATCH",
    "mine": "UnexpectedEnd",
    "detail": "wanted 10 bytes, 0 left"
@@ -49,6 +54,7 @@
    "id": "env-missing-last-signature-byte",
    "target": "device-record",
    "manifest": "Decode(",
+   "class": "Truncated",
    "verdict": "MATCH",
    "mine": "UnexpectedEnd",
    "detail": "wanted 64 bytes, 63 left"
@@ -57,6 +63,7 @@
    "id": "env-version-2",
    "target": "device-record",
    "manifest": "EnvelopeVersion(2)",
+   "class": "Version",
    "verdict": "MATCH",
    "mine": "UnknownVersion",
    "detail": "envelope version 2"
@@ -65,6 +72,7 @@
    "id": "env-kind-grant-in-record",
    "target": "device-record",
    "manifest": "KindMismatch { expected: 1, got: 2 }",
+   "class": "Kind",
    "verdict": "MATCH",
    "mine": "WrongKind",
    "detail": "expected 0x01, got 0x02"
@@ -73,6 +81,7 @@
    "id": "env-kind-zero",
    "target": "device-record",
    "manifest": "KindMismatch { expected: 1, got: 0 }",
+   "class": "Kind",
    "verdict": "MATCH",
    "mine": "UnknownKind",
    "detail": "kind 0x00"
@@ -81,6 +90,7 @@
    "id": "env-suite-2",
    "target": "device-record",
    "manifest": "Suite(2)",
+   "class": "Suite",
    "verdict": "MATCH",
    "mine": "UnknownSuite",
    "detail": "suite 0x02"
@@ -89,6 +99,7 @@
    "id": "env-trailing-one-byte",
    "target": "device-record",
    "manifest": "TrailingBytes(1)",
+   "class": "Trailing",
    "verdict": "MATCH",
    "mine": "EnvelopeTrailing",
    "detail": "1 byte(s) after the envelope"
@@ -97,6 +108,7 @@
    "id": "record-name-empty",
    "target": "device-record",
    "manifest": "NameLength(0)",
+   "class": "NameEmpty",
    "verdict": "MATCH",
    "mine": "NameLength",
    "detail": "0 bytes, must be 1..=64"
@@ -105,6 +117,7 @@
    "id": "record-name-65-bytes",
    "target": "device-record",
    "manifest": "NameLength(65)",
+   "class": "NameTooLong",
    "verdict": "MATCH",
    "mine": "NameLength",
    "detail": "65 bytes, must be 1..=64"
@@ -113,6 +126,7 @@
    "id": "record-name-control",
    "target": "device-record",
    "manifest": "NameControl",
+   "class": "NameControl",
    "verdict": "MATCH",
    "mine": "NameControlChar",
    "detail": "control character in name"
@@ -121,6 +135,7 @@
    "id": "record-x25519-zero",
    "target": "device-record",
    "manifest": "BadEncryptionKey",
+   "class": "X25519Zero",
    "verdict": "MATCH",
    "mine": "ZeroX25519",
    "detail": "an all-zero x25519_pub cannot take part in a key exchange"
@@ -129,6 +144,7 @@
    "id": "record-epoch-zero",
    "target": "device-record",
    "manifest": "EpochZero",
+   "class": "EpochZero",
    "verdict": "MATCH",
    "mine": "ZeroEpoch",
    "detail": "key_epoch 0 is reserved for 'no key'"
@@ -137,6 +153,7 @@
    "id": "record-payload-short",
    "target": "device-record",
    "manifest": "Decode(",
+   "class": "Truncated",
    "verdict": "MATCH",
    "mine": "UnexpectedEnd",
    "detail": "wanted 32 bytes, 20 left"
@@ -145,6 +162,7 @@
    "id": "record-payload-extra-byte",
    "target": "device-record",
    "manifest": "PayloadTrailing(1)",
+   "class": "Trailing",
    "verdict": "MATCH",
    "mine": "PayloadTrailing",
    "detail": "1 byte(s) after the payload"
@@ -153,6 +171,7 @@
    "id": "grant-ops-unknown-bit",
    "target": "grant",
    "manifest": "OpsUnknown(32)",
+   "class": "Ops",
    "verdict": "MATCH",
    "mine": "UnknownOpBit",
    "detail": "ops 0x20 sets undefined bits 0x20"
@@ -161,6 +180,7 @@
    "id": "grant-prefix-dotdot",
    "target": "grant",
    "manifest": "Path(DotDotSegment)",
+   "class": "PathDotDot",
    "verdict": "MATCH",
    "mine": "PathDotDotSegment",
    "detail": "'..' segment"
@@ -169,6 +189,7 @@
    "id": "grant-prefix-absolute",
    "target": "grant",
    "manifest": "Path(LeadingSeparator)",
+   "class": "PathAbsolute",
    "verdict": "MATCH",
    "mine": "PathAbsolute",
    "detail": "leading /"
@@ -177,6 +198,7 @@
    "id": "grant-prefix-trailing-slash",
    "target": "grant",
    "manifest": "Path(TrailingSeparator)",
+   "class": "PathTrailingSlash",
    "verdict": "MATCH",
    "mine": "PathTrailingSlash",
    "detail": "trailing /"
@@ -185,6 +207,7 @@
    "id": "grant-prefix-empty-segment",
    "target": "grant",
    "manifest": "Path(EmptySegment)",
+   "class": "PathEmptySegment",
    "verdict": "MATCH",
    "mine": "PathEmptySegment",
    "detail": "empty segment"
@@ -193,6 +216,7 @@
    "id": "grant-prefix-nfd",
    "target": "grant",
    "manifest": "Path(NotNfc)",
+   "class": "PathNotNfc",
    "verdict": "MATCH",
    "mine": "PathNotNfc",
    "detail": "path is not NFC"
@@ -201,6 +225,7 @@
    "id": "grant-prefix-control",
    "target": "grant",
    "manifest": "Path(Control('\\u{1}'))",
+   "class": "PathControl",
    "verdict": "MATCH",
    "mine": "PathControlChar",
    "detail": "control character"
@@ -209,6 +234,7 @@
    "id": "grant-prefix-backslash",
    "target": "grant",
    "manifest": "Path(Backslash)",
+   "class": "PathBackslash",
    "verdict": "MATCH",
    "mine": "PathBackslash",
    "detail": "backslash separator"
@@ -217,6 +243,7 @@
    "id": "grant-prefix-drive-letter",
    "target": "grant",
    "manifest": "Path(DriveLetter)",
+   "class": "PathDriveLetter",
    "verdict": "MATCH",
    "mine": "PathDriveLetter",
    "detail": "drive letter segment 'C:'"
@@ -225,6 +252,7 @@
    "id": "grant-prefix-component-256",
    "target": "grant",
    "manifest": "Path(ComponentTooLong(256))",
+   "class": "PathComponentTooLong",
    "verdict": "MATCH",
    "mine": "PathSegmentTooLong",
    "detail": "segment 256 bytes > 255"
@@ -233,6 +261,7 @@
    "id": "grant-subject-empty",
    "target": "grant",
    "manifest": "NameLength(0)",
+   "class": "NameEmpty",
    "verdict": "MATCH",
    "mine": "SubjectLength",
    "detail": "0 bytes, must be 1..=64"
@@ -241,6 +270,7 @@
    "id": "list-unsorted",
    "target": "revocation-list",
    "manifest": "RevocationsNotCanonical",
+   "class": "RevocationsUnsorted",
    "verdict": "MATCH",
    "mine": "RevokedNotSorted",
    "detail": "revoked must be strictly sorted and deduplicated"
@@ -249,6 +279,7 @@
    "id": "list-duplicate",
    "target": "revocation-list",
    "manifest": "RevocationsNotCanonical",
+   "class": "RevocationsDuplicate",
    "verdict": "MATCH",
    "mine": "RevokedNotSorted",
    "detail": "revoked must be strictly sorted and deduplicated"
@@ -257,6 +288,7 @@
    "id": "list-payload-short",
    "target": "revocation-list",
    "manifest": "Decode(",
+   "class": "Truncated",
    "verdict": "MATCH",
    "mine": "UnexpectedEnd",
    "detail": "wanted 32 bytes, 8 left"
@@ -265,6 +297,7 @@
    "id": "revrec-version-2",
    "target": "revocation-record",
    "manifest": "RevocationVersion(2)",
+   "class": "Version",
    "verdict": "MATCH",
    "mine": "UnknownVersion",
    "detail": "record version 2"
@@ -273,6 +306,7 @@
    "id": "revrec-serial-zero",
    "target": "revocation-record",
    "manifest": "RevocationSerialZero",
+   "class": "SerialZero",
    "verdict": "MATCH",
    "mine": "ZeroSerial",
    "detail": "serial 0 is not a record"
@@ -281,6 +315,7 @@
    "id": "revrec-target-zero",
    "target": "revocation-record",
    "manifest": "RevocationTargetZero",
+   "class": "TargetZero",
    "verdict": "MATCH",
    "mine": "ZeroTarget",
    "detail": "target is all zero"
@@ -289,6 +324,7 @@
    "id": "revrec-reason-unknown",
    "target": "revocation-record",
    "manifest": "RevocationReason(127)",
+   "class": "Reason",
    "verdict": "MATCH",
    "mine": "UnknownReason",
    "detail": "reason 0x7f"
@@ -297,6 +333,7 @@
    "id": "revrec-payload-short",
    "target": "revocation-record",
    "manifest": "Decode(",
+   "class": "Truncated",
    "verdict": "MATCH",
    "mine": "UnexpectedEnd",
    "detail": "wanted 32 bytes, 10 left"
@@ -305,6 +342,7 @@
    "id": "clock-epoch-zero",
    "target": "clock",
    "manifest": "EpochZero { index: 0 }",
+   "class": "EpochZero",
    "verdict": "UNSUPPORTED",
    "mine": "-",
    "detail": "VectorClock is not specified in docs/protocol.md"
@@ -313,6 +351,7 @@
    "id": "clock-zero-device",
    "target": "clock",
    "manifest": "ZeroDevice { index: 0 }",
+   "class": "ZeroDevice",
    "verdict": "UNSUPPORTED",
    "mine": "-",
    "detail": "VectorClock is not specified in docs/protocol.md"
@@ -321,6 +360,7 @@
    "id": "clock-duplicate",
    "target": "clock",
    "manifest": "Duplicate {",
+   "class": "Duplicate",
    "verdict": "UNSUPPORTED",
    "mine": "-",
    "detail": "VectorClock is not specified in docs/protocol.md"
@@ -329,6 +369,7 @@
    "id": "clock-unsorted",
    "target": "clock",
    "manifest": "Unsorted { index: 0 }",
+   "class": "Unsorted",
    "verdict": "UNSUPPORTED",
    "mine": "-",
    "detail": "VectorClock is not specified in docs/protocol.md"
@@ -337,6 +378,7 @@
    "id": "clock-trailing-byte",
    "target": "clock",
    "manifest": "Decode(",
+   "class": "ClockTrailing",
    "verdict": "UNSUPPORTED",
    "mine": "-",
    "detail": "VectorClock is not specified in docs/protocol.md"
@@ -345,6 +387,7 @@
    "id": "key-35-bytes",
    "target": "encryption-key",
    "manifest": "EncryptionKeyLength(35)",
+   "class": "KeyLength",
    "verdict": "MATCH",
    "mine": "KeyLength",
    "detail": "35 bytes, file is exactly 36"
@@ -353,6 +396,7 @@
    "id": "key-zero-epoch",
    "target": "encryption-key",
    "manifest": "EpochZero",
+   "class": "EpochZero",
    "verdict": "MATCH",
    "mine": "ZeroEpoch",
    "detail": "epoch 0 is reserved for 'no key'"
@@ -361,6 +405,7 @@
    "id": "id-wrong-length",
    "target": "device-id",
    "manifest": "Length",
+   "class": "IdLength",
    "verdict": "MATCH",
    "mine": "DeviceIdLength",
    "detail": "20 symbols required, got 8"
@@ -369,6 +414,7 @@
    "id": "id-bad-symbol",
    "target": "device-id",
    "manifest": "Symbol('U')",
+   "class": "IdSymbol",
    "verdict": "MATCH",
    "mine": "DeviceIdAlphabet",
    "detail": "symbol(s) not in Crockford base32: U"
@@ -377,9 +423,73 @@
    "id": "id-bad-check-group",
    "target": "device-id",
    "manifest": "Checksum",
+   "class": "IdCheck",
    "verdict": "MATCH",
    "mine": "DeviceIdCheck",
-   "detail": "check group TX6J != TX6Y"
+   "detail": "check group TX6J != TX6K"
+  },
+  {
+   "id": "ok-device-record",
+   "target": "device-record",
+   "manifest": "-",
+   "class": "ACCEPTED",
+   "verdict": "MATCH",
+   "mine": "-",
+   "detail": "decoded"
+  },
+  {
+   "id": "ok-grant",
+   "target": "grant",
+   "manifest": "-",
+   "class": "ACCEPTED",
+   "verdict": "MATCH",
+   "mine": "-",
+   "detail": "decoded"
+  },
+  {
+   "id": "ok-revocation-list",
+   "target": "revocation-list",
+   "manifest": "-",
+   "class": "ACCEPTED",
+   "verdict": "MATCH",
+   "mine": "-",
+   "detail": "decoded"
+  },
+  {
+   "id": "ok-revocation-record",
+   "target": "revocation-record",
+   "manifest": "-",
+   "class": "ACCEPTED",
+   "verdict": "MATCH",
+   "mine": "-",
+   "detail": "decoded"
+  },
+  {
+   "id": "ok-clock",
+   "target": "clock",
+   "manifest": "-",
+   "class": "ACCEPTED",
+   "verdict": "UNSUPPORTED",
+   "mine": "-",
+   "detail": "VectorClock is not specified in docs/protocol.md"
+  },
+  {
+   "id": "ok-encryption-key",
+   "target": "encryption-key",
+   "manifest": "-",
+   "class": "ACCEPTED",
+   "verdict": "MATCH",
+   "mine": "-",
+   "detail": "decoded"
+  },
+  {
+   "id": "ok-device-id",
+   "target": "device-id",
+   "manifest": "-",
+   "class": "ACCEPTED",
+   "verdict": "MATCH",
+   "mine": "-",
+   "detail": "decoded"
   }
  ]
 }
