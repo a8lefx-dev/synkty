@@ -106,6 +106,25 @@ Trailers follow the work, not the mood: `Co-authored-by:` only where that party 
 `Reviewed-by:` on the commit that carries the review's fixes, `Reported-by:` where a bug was first
 reported. There is no approval trailer — approval is the merge, and history already records it.
 
+### Who pushes, who clicks
+
+Two identities, and the difference is load-bearing:
+
+- **The owner** — `a8le`, a human account. Approves and merges. Pushes nothing on the bot's branches.
+- **The bot** — `odin-synkty[bot]`, a GitHub App installed on this repository only. Opens pull
+  requests, rebases its own branches, force-pushes with `--force-with-lease`.
+
+Why it is split that way: GitHub refuses to let a pull request's author approve it, administrators
+included. While every push carried the owner's key, every pull request was authored *by the owner*,
+so "code-owner review required" could only be satisfied by an agent approving the owner's work — a
+gate whose key is held by the party it checks. With the bot as author, the owner is a different
+actor and his approval is real.
+
+The corollary, and the one habit to keep: **the owner never presses "Update branch."** That button
+writes a commit under the owner's identity, making him a co-author and — with "require approval of
+the most recent reviewable push" on — invalidating his own approval. The bot rebases and
+force-pushes instead. Keeping a branch current is the bot's job, not a click.
+
 ## The plan, concretely
 
 Before the first edit, as the issue's first comment:
