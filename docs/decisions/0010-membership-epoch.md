@@ -44,6 +44,14 @@ allow-condition for an operation; this record says what the device may do at all
 Stated here because the two sections previously each sounded like the only rule, and a reader could
 implement either and believe they had read the document.
 
+**Both device fields are 32-byte public keys.** `member` and `granted_by` bind keys, not display ids.
+`Grant.subject_pubkey` is already `[32]`, a revocation's `target` is `[32]`, and the wrapping record's
+recipient will be `[32]` (ADR 0011); a membership that named a device by its 10-byte id would be the
+only object here granting a right to a reference instead of a key, and every role check would first
+have to resolve id → record → key. It also makes verification direct: the signature is checked
+against `granted_by` itself, and the trusted-record check runs on the id derived from that key. The
+printed id remains derivable for logs and error text; it is not what the record binds.
+
 **`vault_id` is 16 bytes, chosen at random when the vault is created, and recorded here.**
 Uniform with `Grant`, which is already frozen at 16 and whose vectors exist. 128 random bits give a
 collision probability no one will ever reach for a value drawn once per vault by its owner, and the
@@ -64,6 +72,10 @@ buy nothing.
   may compare them across devices.
 - 16-byte `vault_id` keeps `Grant` and `Membership` on one size; the wrap record (ADR 0011) inherits
   it.
+- A membership record is 98 bytes of payload rather than 54: 44 more bytes per grant, in exchange for
+  naming a key directly and needing no id lookup before a role comparison.
+- The frozen membership vector Prin produced from the 10-byte draft is void; he re-derives it from the
+  text that names keys, and the two encoders must agree before 0.1.0-22 freezes anything.
 - Nothing here constrains M0, which has no vault record at all (§1.5).
 
 ## Enforcement
@@ -86,3 +98,6 @@ buy nothing.
   blocks every other device's records.
 - **32-byte vault id.** Rejected: it re-cuts frozen grant vectors and the id is drawn once, not
   searched, so the extra 16 bytes buy no security.
+- **10-byte device ids in the record.** Rejected: it would bind a right to a truncated hash and force
+  an id→key lookup before any permission check, against the pattern of every other object here, for 44
+  bytes saved per record.

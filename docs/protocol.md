@@ -293,20 +293,28 @@ signed record naming what a device may do inside one vault, and it is the only t
 
 ```
 Membership {            // payload; version and kind come from the envelope
-  vault_id:    [u8; 16],     // the vault this record applies to
-  device_id:   [u8; 10],     // the member: the id payload, check group derived, never sent
-  role:        u8,           // 0x01 owner, 0x02 writer, 0x03 reader
-  epoch:       u64,          // membership epoch for this (vault_id, device_id) pair
-  granted_by:  [u8; 10],     // the device that issued it; must hold owner (see rule 2)
-  issued_at:   i64,          // seconds since the Unix epoch, UTC
+  vault_id:       [u8; 16],   // the vault this record applies to
+  member:         [u8; 32],   // the member's Ed25519 public key
+  role:           u8,         // 0x01 owner, 0x02 writer, 0x03 reader
+  epoch:          u64,        // membership epoch for this (vault_id, member) pair
+  granted_by:     [u8; 32],   // the grantor's Ed25519 public key; must hold owner (rule 2)
+  issued_at:      i64,        // seconds since the Unix epoch, UTC
 }
 ```
 
 Kind `0x04`, signed by the grantor's device key, verified before use. `vault_id` is 16 bytes,
 matching the `Grant` of §1.5 — one size everywhere (ADR 0010).
 
+**Both device fields are 32-byte public keys, not display ids.** A membership binds an access right
+to a key, exactly as `Grant.subject_pubkey` ([32], §1.5) and a revocation's `target` ([32], §1.6) do,
+and as a wrapped key's recipient will ([32], ADR 0011). Naming a device by its 10-byte id would make
+this the one object in the protocol that grants a right to a *reference* rather than a key, and every
+check would need a second lookup — id to record to key — before a role could be compared. The
+printed id is still derivable, `BLAKE3("synkty/device-id/v1" || member)[0..10]` (§1.2), so logs and
+error messages keep the 5×4 form; it is not what the record binds.
+
 **Genesis.** A vault's first owner has nobody to sign for them, so the first record is
-self-granted: `granted_by == device_id`, `role = 0x01`, `epoch = 1`. It is admitted only while the
+self-granted: `granted_by == member`, `role = 0x01`, `epoch = 1`. It is admitted only while the
 local set holds no membership record at all for that `vault_id`, and refused once any record
 exists — the empty-set rule is what makes a first record unspoofable. There is no vault-creation
 object in v1 to look for; this record is the vault's beginning.
@@ -316,16 +324,17 @@ refused exactly as an unknown role is.
 
 A membership record is admitted only if all of these hold:
 
-1. **The signature verifies** against the device key inside `granted_by`'s `DeviceRecord`, that
-   record is the one already trusted for that id, **and the envelope's `signer` field equals
-   `granted_by`**. §1.3 forces verification against `signer`; requiring the two to match means a
-   record cannot name a grantor who did not sign it.
-2. **The grantor owns this vault.** `granted_by` must hold `0x01` **for the same `vault_id`** in the
-   local view at admission; an owner of vault A grants nothing in vault B. A reader cannot mint a
+1. **The signature verifies against `granted_by` itself**, and that key is the one trusted for the
+   device it derives to: `BLAKE3("synkty/device-id/v1" || granted_by)[0..10]` must match a
+   `DeviceRecord` already trusted locally. The envelope's `signer` field must also equal
+   `granted_by`'s id payload, which §1.3 already forces; requiring it here means a record cannot
+   name a grantor who did not sign it.
+2. **The grantor owns this vault.** The `granted_by` key must hold `0x01` **for the same
+   `vault_id`** in the local view at admission; an owner of vault A grants nothing in vault B. A reader cannot mint a
    writer; a writer cannot mint anything. If the grantor's own record has not arrived, the record is
    refused, not queued — the caller re-delivers the same bytes once the dependency is present, and
    then they apply. Admission is a function of the set held, never of arrival order.
-3. **The epoch advances.** `epoch` is **per `(vault_id, device_id)`**, not a vault-wide counter, and
+3. **The epoch advances.** `epoch` is **per `(vault_id, member)`**, not a vault-wide counter, and
    it must be strictly greater than the epoch already held for that pair. This is C-02's lesson
    applied to membership: one issuer's sequence must not be able to block or rewind another's. A
    stale record (lower epoch) is refused, never applied.
