@@ -178,6 +178,12 @@ impl RevocationSet {
         self.targets.len()
     }
 
+    /// How many issuers this peer has a sequence for. A refused record must not change this: an
+    /// entry created by a bad signature would let a stranger occupy a slot in the map.
+    pub fn issuers_tracked(&self) -> usize {
+        self.high_water.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.targets.is_empty()
     }
@@ -199,6 +205,12 @@ impl RevocationSet {
 
     /// Verify and apply. Refused records change nothing: a replayed, skipped or forged record
     /// must not leave the set half-updated, or the peer's next answer would be wrong.
+    ///
+    /// The signature is checked first, before any read or write of the per-issuer map, so a record
+    /// whose signature does not verify against the nominated issuer cannot create an entry or
+    /// advance one. **Which keys are issuers is the caller's decision, not this type's** — the CLI
+    /// nominates the owners in the trust file. What is enforced here is that one accepted issuer
+    /// gets one contiguous sequence and nothing else can touch it.
     pub fn accept(
         &mut self,
         record: &SignedRevocationRecord,
@@ -547,5 +559,81 @@ mod tests {
         peer.accept(&b1, &b.pubkey())
             .expect("B/1 is not stale: B has applied nothing");
         assert_eq!(peer.high_water(&b.pubkey()), 1);
+    }
+    #[test]
+    fn a_forged_record_leaves_the_map_untouched() {
+        // Offered as if it came from the trusted issuer, but signed by someone else. The signature
+        // is checked before the map is read or written, so nothing is created and nothing advances.
+        let victim = owner();
+        let stranger = device(15);
+        let target = device(16).pubkey();
+
+        let mut peer = RevocationSet::new();
+        let forged = RevocationRecord::new(1, target, 1_700_000_100, reason::LOST).expect("shape");
+        let signed_by_stranger = SignedRevocationRecord::sign(&stranger, &forged).expect("sign");
+
+        assert_eq!(
+            peer.accept(&signed_by_stranger, &victim.pubkey()).err(),
+            Some(RecordError::Signature)
+        );
+        assert!(
+            !peer.is_revoked(&target),
+            "a refused record applied its target"
+        );
+        assert_eq!(peer.high_water(&victim.pubkey()), 0);
+        assert_eq!(
+            peer.issuers_tracked(),
+            0,
+            "a refused signature created an issuer entry"
+        );
+        assert_eq!(peer.high_water(&stranger.pubkey()), 0);
+
+        // Not merely empty: the victim's first legitimate record is still the first, so the refused
+        // attempt did not consume serial 1 for that issuer either.
+        let first = SignedRevocationRecord::sign(
+            &victim,
+            &RevocationRecord::new(1, target, 1_700_000_200, reason::RETIRED).expect("shape"),
+        )
+        .expect("sign");
+        peer.accept(&first, &victim.pubkey())
+            .expect("serial 1 is still the first from this issuer");
+        assert!(peer.is_revoked(&target));
+        assert_eq!(peer.issuers_tracked(), 1);
+    }
+
+    #[test]
+    fn one_issuers_sequence_cannot_advance_anothers() {
+        // A stranger with a well-formed sequence of its own — signed by itself, offered under its
+        // own key — must leave the victim's sequence and the target set where they were.
+        let victim = owner();
+        let stranger = device(17);
+        let mut peer = RevocationSet::new();
+
+        for serial in 1..=2u64 {
+            let rec = RevocationRecord::new(
+                serial,
+                device(30 + serial as u8).pubkey(),
+                1_700_000_100,
+                reason::RETIRED,
+            )
+            .expect("shape");
+            let signed = SignedRevocationRecord::sign(&stranger, &rec).expect("sign");
+            peer.accept(&signed, &stranger.pubkey())
+                .expect("the stranger's own sequence is well formed");
+        }
+        assert_eq!(peer.issuers_tracked(), 1);
+        assert_eq!(peer.high_water(&victim.pubkey()), 0, "the victim moved");
+
+        // The victim's serial 1 is untouched by the stranger having reached 2.
+        let target = device(18).pubkey();
+        let first = SignedRevocationRecord::sign(
+            &victim,
+            &RevocationRecord::new(1, target, 1_700_000_300, reason::LOST).expect("shape"),
+        )
+        .expect("sign");
+        peer.accept(&first, &victim.pubkey())
+            .expect("the victim's first record is still first");
+        assert!(peer.is_revoked(&target));
+        assert_eq!(peer.issuers_tracked(), 2);
     }
 }
