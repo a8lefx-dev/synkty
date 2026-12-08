@@ -384,6 +384,14 @@ A membership record is admitted only if all of these hold:
    `DeviceRecord` already trusted locally. The envelope's `signer` field must also equal
    `granted_by`'s id payload, which §1.3 already forces; requiring it here means a record cannot
    name a grantor who did not sign it.
+
+   **The local device counts as trusted for itself, and only for itself.** A founder's self-grant
+   names its own key as `grantor`, and no trust file can contain that key — the trust file lists
+   *other* devices. Without this clause rule 1 and the genesis rule contradict each other: a device
+   that has never paired would have no trusted grantor at all, and no vault could begin. The trust
+   file, plus the local key, is therefore the whole set of acceptable grantors: a record from any
+   other key is refused `untrusted_grantor` however well-formed it is, and being paired is still not
+   a grant of anything.
 2. **The grantor owns this vault.** The `granted_by` key must hold `0x01` **for the same
    `vault_id`** in the local view at admission; an owner of vault A grants nothing in vault B. A reader cannot mint a
    writer; a writer cannot mint anything. If the grantor's own record has not arrived, the record is
