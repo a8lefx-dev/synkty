@@ -22,7 +22,7 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 
 use crate::fingerprint::{confirm_fingerprint, Fingerprint};
 use crate::wordlist::{self, CODE_TTL_SECONDS, CODE_WORDS, WORDLIST_LEN};
-use crate::DeviceRecord;
+use crate::SignedRecord;
 
 /// Version tag mixed into both derivations, so a future pairing protocol cannot be fed these bytes.
 const PAIR_DOMAIN: &[u8] = b"synkty/pair/v1";
@@ -255,10 +255,16 @@ impl PairSession {
         })
     }
 
-    /// Seal this device's record for the other side. Random nonce, prepended; AAD binds the version
-    /// so a sealed blob cannot be replayed into another protocol context.
-    pub fn seal(&self, record: &DeviceRecord) -> Result<Vec<u8>, PairError> {
-        let plaintext = postcard::to_stdvec(record).map_err(|_| PairError::Record)?;
+    /// Seal this device's signed record for the other side.
+    ///
+    /// The payload is the **signed envelope**, not the bare record: the receiving side stores exactly
+    /// the bytes that arrived, and its signature is what the trust file later verifies. Sealing the
+    /// bare record would leave the receiver to sign on the sender's behalf, which it cannot do.
+    ///
+    /// Random nonce, prepended; `synkty/pair/v1` as additional data, so a sealed blob cannot be
+    /// replayed into another protocol context.
+    pub fn seal(&self, record: &SignedRecord) -> Result<Vec<u8>, PairError> {
+        let plaintext = record.encode().map_err(|_| PairError::Record)?;
         let mut nonce = [0u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let cipher = ChaCha20Poly1305::new((&self.key).into());
@@ -277,8 +283,9 @@ impl PairSession {
         Ok(out)
     }
 
-    /// Open the other side's sealed record.
-    pub fn open(&self, sealed: &[u8]) -> Result<DeviceRecord, PairError> {
+    /// Open the other side's sealed record. The envelope's own signature is checked by `decode`, so a
+    /// sender cannot hand over a record it does not hold the key for.
+    pub fn open(&self, sealed: &[u8]) -> Result<SignedRecord, PairError> {
         if sealed.len() < 12 + 16 {
             return Err(PairError::Unseal);
         }
@@ -293,16 +300,19 @@ impl PairSession {
                 },
             )
             .map_err(|_| PairError::Unseal)?;
-        postcard::from_bytes(&plaintext).map_err(|_| PairError::Record)
+        // The envelope has its own canonical encoding; `decode` also checks the signature, so a
+        // sender cannot hand over a record it does not hold the key for.
+        SignedRecord::decode(&plaintext).map_err(|_| PairError::Record)
     }
 
     /// The item's gate: confirm the record that actually arrived.
     pub fn confirm(
         &self,
-        received: &DeviceRecord,
+        received: &SignedRecord,
         confirmed: &Fingerprint,
     ) -> Result<(), PairError> {
-        confirm_fingerprint(received, confirmed)?;
+        let record = received.payload().map_err(|_| PairError::Record)?;
+        confirm_fingerprint(&record, confirmed)?;
         Ok(())
     }
 }
@@ -310,13 +320,14 @@ impl PairSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DeviceKey, EncryptionKey};
+    use crate::{DeviceKey, DeviceRecord, EncryptionKey};
 
-    fn record(seed: u8, name: &str) -> DeviceRecord {
+    fn record(seed: u8, name: &str) -> SignedRecord {
         let key = DeviceKey::from_seed(&[seed; 32]);
         let encryption = EncryptionKey::from_seed(1, &[seed.wrapping_add(5); 32]);
-        DeviceRecord::for_keys(&key, &encryption, name, 1_700_000_000)
-            .expect("a well-formed record")
+        let bare = DeviceRecord::for_keys(&key, &encryption, name, 1_700_000_000)
+            .expect("a well-formed record");
+        SignedRecord::sign(&key, &bare).expect("a signed record")
     }
 
     /// Run both halves of the handshake with the two codes given.
