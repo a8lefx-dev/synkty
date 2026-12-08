@@ -120,14 +120,11 @@ pub fn authorise(set: &MembershipSet, request: &AccessRequest<'_>) -> Result<u8,
 /// The role's name, for a message. An unrecognised wire value is not hidden: a role this build does
 /// not know is a fact the caller should see, not a name invented here.
 fn role_name(role: u8) -> String {
-    // `role_from_wire` is the single validator. An unknown value keeps its number: inventing a
-    // name for a role this build does not know would hide the only interesting fact about it.
-    match crate::role_from_wire(role) {
-        Ok(crate::Role::Owner) => "owner".to_string(),
-        Ok(crate::Role::Writer) => "writer".to_string(),
-        Ok(crate::Role::Reader) => "reader".to_string(),
-        Err(_) => format!("0x{role:02x}"),
-    }
+    // One map, in `role.rs`. An unknown value keeps its number: inventing a name for a role this
+    // build does not know would hide the only interesting fact about it.
+    crate::role::role_wire_name(role)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("0x{role:02x}"))
 }
 
 fn hex(bytes: &[u8]) -> String {

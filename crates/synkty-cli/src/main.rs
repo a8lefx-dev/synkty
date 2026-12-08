@@ -820,13 +820,7 @@ fn vault_check(config: &Config, options: &VaultOptions) -> Result<ExitCode, Stri
         Ok(role) => {
             println!(
                 "ACCESS ok role={} op={} path={}",
-                synkty_identity::role::role_from_wire(role)
-                    .map(|r| match r {
-                        synkty_identity::Role::Owner => "owner",
-                        synkty_identity::Role::Writer => "writer",
-                        synkty_identity::Role::Reader => "reader",
-                    })
-                    .unwrap_or("unknown"),
+                synkty_identity::role::role_wire_name(role).unwrap_or("unknown"),
                 options.op.name(),
                 options.path
             );
