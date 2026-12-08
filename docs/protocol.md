@@ -75,7 +75,7 @@ declaration order, no maps, no floats; the envelope is postcard too.
 Signed {
   version:   u8 = 1,        // envelope format version
   kind:      u8,            // 0x01 record, 0x02 grant, 0x03 revocation, 0x04 membership,
-                            // 0x05 revocation record (§1.6)
+                            // 0x05 revocation record (§1.6), 0x06 recovery record (§1.12)
   suite:     u8 = 0x01,     // Ed25519 over the domain-prefixed bytes below
   payload:   bytes,         // canonical postcard of the object; no version/kind inside
   signer:    [u8; 10],      // the signer's device-id payload
@@ -289,9 +289,10 @@ kind record, `01` suite Ed25519, `28` payload length 40, then the payload:
 
 **Every class in the exit criterion has a row.** Eight classes are named — ids, records, grants,
 membership, revocations, wrapping, clocks, paths — and each one's bytes are frozen above or below.
-Two of them are not signed objects, and the row is the bytes a peer must reproduce either way: a
-wrap's derivation, and the bytes a path becomes. A class without a row is a class two
-implementations can disagree about while both claiming conformance.
+**Four** of them are not signed objects — ids (derived, §1.2), wrapping (§1.13), clocks (an unframed
+payload, ADR 0005) and paths (a string rule, §1.10) — and for those the row is the bytes or values a
+peer must reproduce, not a signature. A class without a row is a class two implementations can
+disagree about while both claiming conformance.
 
 **Device id payload** — the 10 payload bytes and the 4 check symbols, derived from the vector key
 above. Printed form `RTND-J104-0Y6X-YFTW-TX6K`; payload:
@@ -306,8 +307,8 @@ layout: `01` version, `04` kind membership, `01` suite, `57` payload length 87:
 `0104015722222222222222222222222222222222111111111111111111111111111111111111111111111111111111111111111102013b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da2980c49fd50cc6aad90404078ddf3f5c131f2b01dd85e4b2413ddd9c750e053e1a60e9f74ff4eec64617e82943fe3169cb5a95e6d2c8c11660152fbc28f7a47fdb108d480562bb7b47292fa02634f104`
 
 **Wrapping derivation** — `shared = 0x66 × 32`, `ephemeral = 0x77 × 32` (the public half),
-`vault_id = 0x22 × 16`, `recipient = 0x11 × 32`, `wrap_epoch = 1`, through §1.5's three functions.
-A wrap is not signed (ADR 0011), so the frozen surface is the derivation a recipient must
+`vault_id = 0x22 × 16`, `recipient = 0x11 × 32`, `wrap_epoch = 1`, through the three functions §1.13
+defines. A wrap is not signed (ADR 0011), so the frozen surface is the derivation a recipient must
 reproduce — a different key here means a wrap that cannot be opened by anyone.
 
 key `f4bb3bcf205d469d562e92f3dcb6b473174ec023fdb2eb9b84eaa9fef69f69f8` ·
@@ -319,6 +320,21 @@ encoded canonically. `seq = 0` is a legal value and this row is where an impleme
 treats it as "empty" finds out:
 
 `02aaaaaaaaaaaaaaaaaaaa0100bbbbbbbbbbbbbbbbbbbb0207`
+
+A clock is a **sorted vector, one pair per `(dev, epoch)`**, and a clock that is not already
+canonical is refused rather than repaired — ADR 0005 is the decision, and these are its five rules,
+reached by decode as much as by encode:
+
+1. at most 4,096 pairs;
+2. strictly ascending by `(dev, epoch)`;
+3. a repeated `(dev, epoch)` is refused, never collapsed to the larger `seq`;
+4. `epoch != 0` — 0 is "no key" (§1.1, ADR 0003);
+5. `dev` is never all zeros — no key derives that id (§1.2).
+
+`seq` may be any `u64`, including 0. **A clock is not an envelope**, so §1.3's rules that name an
+envelope do not reach it: bytes trailing a complete clock are refused by the clock's own decode
+error, which is a different class from the envelope's `PayloadTrailing`. The corpus row
+`clock-trailing-byte` means the former.
 
 **Path bytes** — a path is not signed, and it is not stored as typed. Input
 `notes/Café.md` with `é` as `e` + U+0301 (decomposed) is **refused** as `NotNfc`, never repaired;
@@ -559,6 +575,74 @@ can reach a peer is a paper credential with a network attack surface, whatever t
 
 `BLAKE3(vault_key)[0..16]` in hex, rendered as `key_fingerprint`, is printed by both the sealing and the
 recovering command so two machines can agree on "same key" without either printing the key.
+
+---
+
+### 1.13 Wrapped key
+
+A membership record (§1.11) says who may be in a vault and carries no key. The vault key travels to
+each member once, sealed to that member, and never inside a record — a record carrying the key would
+hand it to everyone who stores the record, a relay included. ADR 0011 is the decision; this section
+is the layout an implementation must reproduce.
+
+```
+WrappedKey {
+  version:     u8 = 0x01,
+  vault_id:    [u8; 16],
+  recipient:   [u8; 32],   // the member's Ed25519 identity key, as §1.11's `member`
+  ephemeral:   [u8; 32],   // public half of a fresh X25519 secret, per wrap
+  wrap_epoch:  u64,
+  nonce:       [u8; 12],
+  sealed:      [u8; 48],   // the 32-byte vault key, then the 16-byte Poly1305 tag
+}
+```
+
+**There is no envelope and no framing.** A wrap is not a `Signed<T>`: it carries no kind, no suite, no
+length prefix, and its signature would prove nothing a recipient needs (only the recipient can read
+it). The bytes are the seven fields above, in order, at fixed widths: 1 + 16 + 32 + 32 + 8 + 12 + 48 =
+**149 bytes, at every epoch**. Version leads, so a future layout can be refused rather than misread.
+
+**`wrap_epoch` is 8 bytes, little-endian** — in the wrap and in the AAD. §1.3 makes the fields of a
+*payload inside an envelope* postcard, and postcard writes a `u64` as a varint, so a wrap length that
+varied with the epoch would be the reading two sections apart. A wrap is not a payload: its widths are
+fixed here, and an implementation that varints this field produces 142 bytes at epoch 1 and cannot
+open a wrap the protocol defines.
+
+**Derivation**, with `‖` as concatenation of raw bytes and `shared = X25519(ephemeral_secret,
+recipient's x25519_pub)`:
+
+```
+key   = BLAKE3::derive_key("synkty/wrap/v1", shared ‖ vault_id ‖ recipient ‖ wrap_epoch)
+nonce = BLAKE3(ephemeral ‖ vault_id ‖ recipient ‖ wrap_epoch)[0..12]
+aad   = version ‖ vault_id ‖ recipient ‖ wrap_epoch                    (1 + 16 + 32 + 8 = 57 bytes)
+```
+
+`derive_key`, not `keyed_hash`: the context string is the domain separation, so a shared secret reused
+by some future construction cannot land on this key. The nonce is derived from the ephemeral rather
+than random, so a restore from a snapshot cannot replay one. The AAD binds the addressing, never the
+message — the vault key is the message.
+
+**Refusals, in this order**, because the AEAD would refuse a wrong epoch, vault or recipient anyway and
+report "wrong key", which is the wrong diagnosis for access that was merely re-granted:
+
+1. unknown `version` — `Version`;
+2. `wrap_epoch` differing from the membership record's `epoch` — `EpochMismatch`, and a re-grant re-wraps;
+3. `vault_id` not this vault — `VaultMismatch`;
+4. `recipient` not this member — `NotTheRecipient`;
+5. an all-zero shared secret — `WeakPeerKey`, since X25519 cannot report a low-order peer key itself;
+6. the AEAD refusing the sealed body — `Open`.
+
+The names are the ones the refusal surfaces as; two implementations that refuse correctly and call it
+different things cannot compare logs, and an epoch mismatch read as "wrong key" sends someone to the
+wrong repair.
+
+**One wrap per member per epoch**, and an old wrap is useless rather than stale: a device that rotates
+its X25519 key cannot open wraps addressed to the old one, and the epoch is the moment to re-wrap. A
+member's own wrap is the only copy of the key they hold for a vault they did not found, so losing
+every wrap plus every holder is what offline recovery (§1.12) exists for.
+
+> Not yet in code: `WrappedKey` has no `encode`/`decode` today, so a wrap cannot actually travel
+> between peers yet. Adding one is a separate change, and it may not alter the bytes above.
 
 ---
 
