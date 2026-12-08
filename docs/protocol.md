@@ -287,6 +287,47 @@ kind record, `01` suite Ed25519, `28` payload length 40, then the payload:
 
 `0105012801014444444444444444444444444444444444444444444444444444444444444444c8c59fd50c01c6aad90404078ddf3f5c25bf597ed1cd8579665f575d329b7d9f42a015a50537c6a0b70a5948ae710f736a2738204d287b50f3808a9bb28d08761391ba3899e53b0b6d2cb4b689709302`
 
+**Every class in the exit criterion has a row.** Eight classes are named — ids, records, grants,
+membership, revocations, wrapping, clocks, paths — and each one's bytes are frozen above or below.
+Two of them are not signed objects, and the row is the bytes a peer must reproduce either way: a
+wrap's derivation, and the bytes a path becomes. A class without a row is a class two
+implementations can disagree about while both claiming conformance.
+
+**Device id payload** — the 10 payload bytes and the 4 check symbols, derived from the vector key
+above. Printed form `RTND-J104-0Y6X-YFTW-TX6K`; payload:
+
+`c6aad90404078ddf3f5c`
+
+**Membership envelope** — `Membership { vault_id = 0x22 × 16, member = 0x11 × 32, role = writer
+(0x02), epoch = 1, granted_by = the vector key, issued_at = 1700000000 }`, signed by the vector key.
+Kind `0x04`; payload 87 bytes, so the envelope is 4 + 87 + 10 + 64 = 165. The first bytes show the
+layout: `01` version, `04` kind membership, `01` suite, `57` payload length 87:
+
+`0104015722222222222222222222222222222222111111111111111111111111111111111111111111111111111111111111111102013b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da2980c49fd50cc6aad90404078ddf3f5c131f2b01dd85e4b2413ddd9c750e053e1a60e9f74ff4eec64617e82943fe3169cb5a95e6d2c8c11660152fbc28f7a47fdb108d480562bb7b47292fa02634f104`
+
+**Wrapping derivation** — `shared = 0x66 × 32`, `ephemeral = 0x77 × 32` (the public half),
+`vault_id = 0x22 × 16`, `recipient = 0x11 × 32`, `wrap_epoch = 1`, through §1.5's three functions.
+A wrap is not signed (ADR 0011), so the frozen surface is the derivation a recipient must
+reproduce — a different key here means a wrap that cannot be opened by anyone.
+
+key `f4bb3bcf205d469d562e92f3dcb6b473174ec023fdb2eb9b84eaa9fef69f69f8` ·
+nonce `91f8ed8643434564f1590613` ·
+AAD `012222222222222222222222222222222211111111111111111111111111111111111111111111111111111111111111110100000000000000` (57 bytes: version ‖ vault_id ‖ recipient ‖ epoch)
+
+**Vector clock** — two entries, `(0xAA × 10, epoch 1, seq 0)` then `(0xBB × 10, epoch 2, seq 7)`,
+encoded canonically. `seq = 0` is a legal value and this row is where an implementation that
+treats it as "empty" finds out:
+
+`02aaaaaaaaaaaaaaaaaaaa0100bbbbbbbbbbbbbbbbbbbb0207`
+
+**Path bytes** — a path is not signed, and it is not stored as typed. Input
+`notes/Café.md` with `é` as `e` + U+0301 (decomposed) is **refused** as `NotNfc`, never repaired;
+the NFC form is what an implementation accepts and stores. So the frozen pair is the refused bytes
+and the accepted bytes:
+
+input `6e6f7465732f43616665cc812e6d64` → refused · accepted `6e6f7465732f436166c3a92e6d64` =
+`notes/Café.md`
+
 A printed id is 20 symbols (16 payload + 4 check) in 5 groups of 4 — 24 characters including the
 separators. `DEVICE_ID_DISPLAY_LEN` is 24; an earlier stub said 23, which no printed id could satisfy.
 
