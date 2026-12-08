@@ -13,6 +13,9 @@ use synkty_identity::access::{authorise, AccessError, AccessRequest};
 use synkty_identity::fingerprint::Fingerprint;
 use synkty_identity::membership::{MembershipSet, SignedMembership};
 use synkty_identity::pairing::{JoinerHandshake, Offer, OffererHandshake, PairCode, PairSession};
+use synkty_identity::recovery::{
+    self, open_vault_key, seal_vault_key, RecoveryError, RecoveryMaterial, SignedRecovery,
+};
 use synkty_identity::role::Op;
 use synkty_identity::{
     revocation, DeviceId, DeviceKey, DeviceRecord, EncryptionKey, RevocationList, SignedGrant,
@@ -102,6 +105,17 @@ impl Config {
     /// never re-derived from the current clock.
     fn created_path(&self) -> PathBuf {
         self.dir.join("identity.created")
+    }
+
+    /// The recovery record: a vault key sealed under words that live on paper. §1.12.
+    fn recovery_path(&self) -> PathBuf {
+        self.dir.join("recovery.record")
+    }
+
+    /// Present while the sync daemon runs. Recovery refuses on a live lock — the flag alone says
+    /// the operator *intends* to be offline; the lock says whether they actually are.
+    fn daemon_lock_path(&self) -> PathBuf {
+        self.dir.join("daemon.lock")
     }
 }
 
@@ -844,6 +858,281 @@ fn vault_check(config: &Config, options: &VaultOptions) -> Result<ExitCode, Stri
     }
 }
 
+/// Options for `recovery record`.
+struct RecoveryRecordOptions {
+    vault: String,
+    key: Option<String>,
+    out: Option<String>,
+}
+
+impl RecoveryRecordOptions {
+    fn parse(args: &[&str]) -> Result<Self, String> {
+        let mut vault = None;
+        let mut key = None;
+        let mut out = None;
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value.to_string())),
+                None => (*arg, None),
+            };
+            let mut value = || -> Result<String, String> {
+                inline
+                    .clone()
+                    .or_else(|| iter.next().map(|v| (*v).to_string()))
+                    .ok_or_else(|| format!("{flag} needs a value"))
+            };
+            match flag {
+                "--vault" => vault = Some(value()?),
+                "--key" => key = Some(value()?),
+                "--out" => out = Some(value()?),
+                other => return Err(format!("recovery record does not take {other}")),
+            }
+        }
+        Ok(RecoveryRecordOptions {
+            vault: vault.ok_or("recovery record needs --vault <32 hex characters>")?,
+            key,
+            out,
+        })
+    }
+}
+
+/// Options for `recovery open`.
+struct RecoveryOpenOptions {
+    vault: String,
+    record: String,
+    words: String,
+    offline: bool,
+    out: Option<String>,
+}
+
+impl RecoveryOpenOptions {
+    fn parse(args: &[&str]) -> Result<Self, String> {
+        let mut vault = None;
+        let mut record = None;
+        let mut words = None;
+        let mut offline = false;
+        let mut out = None;
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value.to_string())),
+                None => (*arg, None),
+            };
+            let mut value = || -> Result<String, String> {
+                inline
+                    .clone()
+                    .or_else(|| iter.next().map(|v| (*v).to_string()))
+                    .ok_or_else(|| format!("{flag} needs a value"))
+            };
+            match flag {
+                "--vault" => vault = Some(value()?),
+                "--record" => record = Some(value()?),
+                // `--words -` reads the phrase from stdin: twenty-four words typed as a command
+                // argument are twenty-four words in this machine's process list.
+                "--words" => {
+                    let text = value()?;
+                    if text == "-" {
+                        let mut line = String::new();
+                        std::io::stdin()
+                            .read_line(&mut line)
+                            .map_err(|e| format!("cannot read the phrase from stdin: {e}"))?;
+                        words = Some(line);
+                    } else {
+                        words = Some(text);
+                    }
+                }
+                "--offline" => offline = true,
+                "--out" => out = Some(value()?),
+                other => return Err(format!("recovery open does not take {other}")),
+            }
+        }
+        Ok(RecoveryOpenOptions {
+            vault: vault.ok_or("recovery open needs --vault <32 hex characters>")?,
+            record: record.ok_or("recovery open needs --record <file>")?,
+            words: words.ok_or("recovery open needs --words <24 words> (or --words -)")?,
+            offline,
+            out,
+        })
+    }
+}
+
+/// Seal the vault key under fresh words and write the record.
+///
+/// The words are printed exactly once, here, and nothing on this machine can print them again:
+/// the material is not stored, only used. That is the whole security model — paper is the copy.
+fn recovery_record(config: &Config, options: &RecoveryRecordOptions) -> Result<ExitCode, String> {
+    let vault_id = parse_vault_id(&options.vault)?;
+    let key = load_key(config)?;
+
+    let (vault_key, key_path, generated) = match &options.key {
+        Some(path) => {
+            let text = fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {path}: {e}"))?
+                .trim()
+                .to_string();
+            let bytes: Vec<u8> = (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(text.get(i..i + 2).unwrap_or("zz"), 16))
+                .collect::<Result<_, _>>()
+                .map_err(|_| format!("{path} is not hex"))?;
+            let vault_key: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| format!("{path} must hold 64 hex characters"))?;
+            (vault_key, PathBuf::from(path), false)
+        }
+        // Re-sealing an existing vault must reuse its key: minting a second one would produce a
+        // record that recovers a key nothing else uses, and the paper for the first would look
+        // just as valid. Found by the drill, which is what the drill is for.
+        None if config.dir.join("vault.key").exists() => {
+            let text = fs::read_to_string(config.dir.join("vault.key"))
+                .map_err(|e| e.to_string())?
+                .trim()
+                .to_string();
+            let bytes: Vec<u8> = (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(text.get(i..i + 2).unwrap_or("zz"), 16))
+                .collect::<Result<_, _>>()
+                .map_err(|_| "vault.key is not hex".to_string())?;
+            let vault_key: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "vault.key must hold 64 hex characters".to_string())?;
+            (vault_key, config.dir.join("vault.key"), false)
+        }
+        None => (
+            recovery::fresh_vault_key(),
+            config.dir.join("vault.key"),
+            true,
+        ),
+    };
+
+    if generated {
+        fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
+        write_secret(&key_path, hex(&vault_key).as_bytes())?;
+    }
+
+    let material = RecoveryMaterial::generate();
+    let record =
+        seal_vault_key(&key, &material, &vault_id, &vault_key).map_err(|e| e.to_string())?;
+    let record_path = options
+        .out
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config.recovery_path());
+    if let Some(parent) = record_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // Refuse to overwrite: a second record with fresh words silently retires the paper copy of
+    // the first, and "the file was replaced" is not a thing an operator can see after the fact.
+    write_secret(&record_path, &record.encode().map_err(|e| e.to_string())?)?;
+
+    println!("vault            {}", hex(&vault_id));
+    println!("record           {}", record_path.display());
+    println!("vault key        {}", key_path.display());
+    println!("key fingerprint  {}", recovery::key_fingerprint(&vault_key));
+    println!("signer           {}", key.device_id().display());
+    println!();
+    println!("Write these down. They are shown once and cannot be printed again.");
+    for (i, word) in material.to_words().split_whitespace().enumerate() {
+        if i % 4 == 0 {
+            if i > 0 {
+                println!();
+            }
+            print!("{:02}  ", i + 1);
+        }
+        print!("{word:<10} ");
+    }
+    println!();
+    println!();
+    println!(
+        "Restore on a new machine: synkty recovery open --vault {} --record {} --words - --offline",
+        hex(&vault_id),
+        record_path.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Get the vault key back from the words. Refuses unless the operator says offline *and* nothing
+/// holds the daemon lock.
+fn recovery_open(config: &Config, options: &RecoveryOpenOptions) -> Result<ExitCode, String> {
+    let vault_id = parse_vault_id(&options.vault)?;
+
+    if let Err(err) = recovery::require_offline(options.offline, Some(&config.daemon_lock_path())) {
+        println!("RECOVERY refused reason={}", recovery_reason(&err));
+        eprintln!("synkty: {err}");
+        return Ok(ExitCode::FAILURE);
+    }
+
+    let bytes =
+        fs::read(&options.record).map_err(|e| format!("cannot read {}: {e}", options.record))?;
+    let record = match SignedRecovery::decode(&bytes) {
+        Ok(record) => record,
+        Err(err) => {
+            println!("RECOVERY refused reason=not_a_recovery_record");
+            eprintln!("synkty: {}", options.record);
+            eprintln!("synkty: {err}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+
+    let material = match RecoveryMaterial::from_words(&options.words) {
+        Ok(material) => material,
+        Err(err) => {
+            println!("RECOVERY refused reason={}", recovery_reason(&err));
+            eprintln!("synkty: {err}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+
+    let payload = record.payload().map_err(|e| e.to_string())?;
+    if payload.vault_id != vault_id {
+        // Same refusal as wrong words: the caller does not get to learn which of the two it was.
+        println!("RECOVERY refused reason=material");
+        eprintln!("synkty: {}", RecoveryError::Material);
+        return Ok(ExitCode::FAILURE);
+    }
+
+    let vault_key = match open_vault_key(&material, &record) {
+        Ok(key) => key,
+        Err(err) => {
+            println!("RECOVERY refused reason={}", recovery_reason(&err));
+            eprintln!("synkty: {err}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+
+    let out = options
+        .out
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config.dir.join("recovered.key"));
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_secret(&out, hex(&vault_key).as_bytes())?;
+    println!(
+        "RECOVERY ok vault={} key_fingerprint={} key_file={}",
+        hex(&vault_id),
+        recovery::key_fingerprint(&vault_key),
+        out.display()
+    );
+    println!("This device holds the vault key and nothing else: no membership, no grants, no");
+    println!("owner authority. An owner still has to sign for it before `vault check` passes.");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The stable token a refusal is greppable by, separate from its prose.
+fn recovery_reason(err: &RecoveryError) -> &'static str {
+    match err {
+        RecoveryError::Words { .. } => "words",
+        RecoveryError::Checksum => "checksum",
+        RecoveryError::Material => "material",
+        RecoveryError::Record(_) => "not_a_recovery_record",
+        RecoveryError::NeedsOfflineFlag => "needs_offline_flag",
+        RecoveryError::DaemonRunning { .. } => "daemon_running",
+    }
+}
+
 fn usage() -> String {
     [
         "synkty — local-first notes and file sync",
@@ -863,11 +1152,18 @@ fn usage() -> String {
         "  synkty pair offer --listen <addr>  show a six-word code and wait for one other device",
         "  synkty pair join <addr> --code <six words>  join that offer, then confirm the fingerprint",
         "                                both commands take --name <label> and --confirm <fingerprint>",
+        "  synkty recovery record --vault <hex> [--key <file>] [--out <file>]",
+        "                                seal the vault key under twenty-four words, shown once",
+        "  synkty recovery open --vault <hex> --record <file> --words <24 words> --offline",
+        "                                get the vault key back on a new machine; refuses live",
         "  synkty grant show <file>      print the rights a grant file carries",
         "  synkty help                   print this list",
         "",
         "Pairing: the code is read aloud, never sent; the fingerprint is typed, never assumed.",
         "See docs/protocol.md §1.7.",
+        "",
+        "Recovery: twenty-four words restore the vault key and nothing else — no membership, no",
+        "owner authority. It runs offline only, with the daemon stopped. See §1.12.",
     ]
     .join("\n")
 }
@@ -1041,6 +1337,14 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         ["vault", "check", rest @ ..] => {
             let options = VaultOptions::parse(rest)?;
             vault_check(&config, &options)
+        }
+        ["recovery", "record", rest @ ..] => {
+            let options = RecoveryRecordOptions::parse(rest)?;
+            recovery_record(&config, &options)
+        }
+        ["recovery", "open", rest @ ..] => {
+            let options = RecoveryOpenOptions::parse(rest)?;
+            recovery_open(&config, &options)
         }
         ["pair", "offer", rest @ ..] => {
             let options = PairOptions::parse(rest)?;
