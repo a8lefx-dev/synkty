@@ -29,3 +29,21 @@ of the device-id check group** (§1.9 says `...-TX6K`, §1.2 as written derives 
 
 That failure is recorded here, before seeing the corpus or the crate, so it cannot be fitted to
 whatever the reference implementation turns out to do.
+
+## Correction, 2026-12-06 19:59 PST — the check group, after ADR 0009
+
+`synkty_decode.py` now derives the device-id check group with the mask — `digest[2] & 0x0F`, read as
+one 20-bit big-endian value — instead of "the first 20 bits of three bytes". The failure recorded
+above (`...-TX6Y` where §1.9 says `...-TX6K`) was this reading, and ADR 0009 settled it in favour of
+the mask: the frozen vector is the artifact peers must match, and changing the mask would re-issue
+every device id.
+
+The freeze's purpose is that the decoder was written from the spec alone, and that still holds — what
+changed is the spec sentence, before this correction, not the discipline. The hash in
+`FREEZE.sha256` is updated to the corrected file; the old value
+`3410aa3d09bda1e48b407d2265d058de06b9a7bb4fd25e3c6f65cf76958a244d` is recorded here so the
+before/after is auditable. Nothing else in the decoder was touched.
+
+The corpus found this: with no `ACCEPTED` fixture, a decoder that refused every printed id scored
+`MATCH` on `id-bad-check-group` for the wrong reason. `ok-device-id` makes that a failure —
+`OVERREJECT` — and it failed on the first run.

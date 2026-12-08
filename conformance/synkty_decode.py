@@ -99,13 +99,28 @@ def b32(data, symbols):
     return "".join(CROCKFORD[int(bits[i * 5:i * 5 + 5].ljust(5, "0"), 2)] for i in range(symbols))
 
 
+def _check_group(payload10: bytes) -> str:
+    """The 4-symbol check group over a 10-byte id payload.
+
+    ADR 0009: the group is the first three bytes of
+    `blake3("synkty/device-id-check/v1" || payload)`, with the **top nibble of the third byte masked
+    off**, read as one 20-bit big-endian value in four Crockford symbols. "The first 20 bits" is the
+    reading §1.2 used before the fix, and it disagrees with the frozen §1.9 vector on the last
+    symbol; the mask is what the vector is built from, so the mask is what this implements.
+    """
+    digest = blake3_ref.blake3(ID_CHECK_DOMAIN + payload10, 3)
+    c20 = (digest[0] << 12) | (digest[1] << 4) | (digest[2] & 0x0F)
+    return "".join(CROCKFORD[(c20 >> (15 - 5 * i)) & 0x1F] for i in range(4))
+
+
 def device_id(pubkey32: bytes):
     """§1.2: 80-bit payload + 20-bit check, 5 groups of 4."""
     if len(pubkey32) != 32:
         raise DecodeError("BadPubkey", "device id needs a 32-byte Ed25519 public key")
     payload = blake3_ref.blake3(ID_DOMAIN + pubkey32, 10)
-    check = blake3_ref.blake3(ID_CHECK_DOMAIN + payload, 3)
-    text = b32(payload, 16) + b32(check, 4)
+    check = bytearray(blake3_ref.blake3(ID_CHECK_DOMAIN + payload, 3))
+    check[2] &= 0x0F
+    text = b32(payload, 16) + _check_group(payload)
     return {"payload": payload, "check_bytes": check, "bare": text,
             "display": "-".join(text[i:i + 4] for i in range(0, 20, 4))}
 
@@ -121,7 +136,7 @@ def parse_device_id(text: str) -> bytes:
     if bad:
         raise DecodeError("DeviceIdAlphabet", f"symbol(s) not in Crockford base32: {''.join(bad)}")
     payload, check = s[:16], s[16:]
-    want = b32(blake3_ref.blake3(ID_CHECK_DOMAIN + _unb32(payload, 10), 3), 4)
+    want = _check_group(_unb32(payload, 10))
     if check != want:
         raise DecodeError("DeviceIdCheck", f"check group {check} != {want}")
     return _unb32(payload, 10)
