@@ -138,6 +138,27 @@ pub fn wrap_to(
     })
 }
 
+/// The three values §1.5 derives from one shared secret: the AEAD key, the nonce and the
+/// additional data. Exposed because they are the part another implementation has to reproduce
+/// byte-for-byte, and a conformance test needs to pin them without building a whole wrap — which
+/// would draw its ephemeral from the OS and prove nothing twice.
+///
+/// Nothing in this module calls this for real work; [`wrap_to`] derives the same three values
+/// inline. If the two ever disagree, the §1.9 vector fails and this doc comment is a lie.
+pub fn wrap_derivation(
+    shared: &[u8; 32],
+    ephemeral: &[u8; 32],
+    vault_id: &[u8; 16],
+    recipient: &[u8; 32],
+    wrap_epoch: u64,
+) -> ([u8; 32], [u8; 12], Vec<u8>) {
+    (
+        wrap_key(shared, vault_id, recipient, wrap_epoch),
+        wrap_nonce(ephemeral, vault_id, recipient, wrap_epoch),
+        additional_data(WRAP_VERSION, vault_id, recipient, wrap_epoch),
+    )
+}
+
 /// Open a wrap, and refuse it unless it belongs to this membership record and this epoch.
 ///
 /// The three refusals before the AEAD are not redundant with it: the AAD covers `vault_id`,
