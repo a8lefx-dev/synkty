@@ -15,12 +15,14 @@
 //! its consequences are recorded in `docs/decisions/0002-signed-envelope.md`.
 
 pub mod clock;
+pub mod fingerprint;
 pub mod membership;
 pub mod path;
 pub mod revocation;
 pub mod role;
 pub mod wrapping;
 
+pub use fingerprint::{confirm_fingerprint, Fingerprint, PairError, ParseFingerprintError};
 pub use role::{permits, permits_wire, permits_with_grant, role_from_wire, role_to_wire, Op, Role};
 
 use std::marker::PhantomData;
@@ -41,6 +43,45 @@ pub const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// The 80-bit payload is 16 symbols; the 20-bit check group is 4.
 const PAYLOAD_SYMBOLS: usize = 16;
 const CHECK_SYMBOLS: usize = 4;
+
+/// The 20-bit check group for a 10-byte identifier payload.
+///
+/// One derivation for every printed identifier: a device id and a record fingerprint differ in what
+/// they hash, never in how the check group is computed. The top 4 bits of the third byte are unused.
+pub(crate) fn id_check(payload: &[u8; 10]) -> [u8; 3] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(CHECK_DOMAIN);
+    hasher.update(payload);
+    let digest = hasher.finalize();
+    let mut check = [0u8; 3];
+    check.copy_from_slice(&digest.as_bytes()[..3]);
+    check[2] &= 0x0F;
+    check
+}
+
+/// Render 10 payload bytes plus a 20-bit check group as 20 Crockford symbols.
+///
+/// One renderer for every printed identifier here: a device id and a record fingerprint must not
+/// be able to drift into two different alphabets or group lengths, because a human reads both
+/// aloud to compare them.
+pub(crate) fn render_groups(payload: &[u8; 10], check: &[u8; 3]) -> String {
+    // 10 payload bytes are exactly 80 bits = 16 symbols of 5 bits.
+    let mut v: u128 = 0;
+    for b in payload {
+        v = (v << 8) | *b as u128;
+    }
+    let mut out = String::with_capacity(PAYLOAD_SYMBOLS + CHECK_SYMBOLS);
+    for i in 0..PAYLOAD_SYMBOLS {
+        let shift = 75 - 5 * i;
+        out.push(ALPHABET[((v >> shift) & 0x1F) as usize] as char);
+    }
+    // The check group is 20 bits = 4 symbols.
+    let c20 = ((check[0] as u32) << 12) | ((check[1] as u32) << 4) | (check[2] as u32 & 0x0F);
+    for i in 0..CHECK_SYMBOLS {
+        out.push(ALPHABET[((c20 >> (15 - 5 * i)) & 0x1F) as usize] as char);
+    }
+    out
+}
 
 /// Domain separators. Never change these without a new id version: they are what makes
 /// a device id mean "this key, for this protocol", not just "a hash of some bytes".
@@ -125,15 +166,7 @@ impl DeviceId {
         let mut payload = [0u8; 10];
         payload.copy_from_slice(&digest.as_bytes()[..10]);
 
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(CHECK_DOMAIN);
-        hasher.update(&payload);
-        let digest = hasher.finalize();
-        let mut check = [0u8; 3];
-        check.copy_from_slice(&digest.as_bytes()[..3]);
-
-        // The check group is 20 bits, so the top 4 bits of the third byte are not used.
-        check[2] &= 0x0F;
+        let check = id_check(&payload);
         Self { payload, check }
     }
 
@@ -141,13 +174,7 @@ impl DeviceId {
     /// when reading the signer field of an envelope: the bytes on the wire are the
     /// payload, and the check group is derived, never trusted from input.
     pub fn from_payload(payload: [u8; 10]) -> Self {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(CHECK_DOMAIN);
-        hasher.update(&payload);
-        let digest = hasher.finalize();
-        let mut check = [0u8; 3];
-        check.copy_from_slice(&digest.as_bytes()[..3]);
-        check[2] &= 0x0F;
+        let check = id_check(&payload);
         Self { payload, check }
     }
 
@@ -173,24 +200,7 @@ impl DeviceId {
     }
 
     fn symbols(&self) -> String {
-        // 10 payload bytes are exactly 80 bits = 16 symbols of 5 bits.
-        let mut v: u128 = 0;
-        for b in self.payload {
-            v = (v << 8) | b as u128;
-        }
-        let mut out = String::with_capacity(PAYLOAD_SYMBOLS + CHECK_SYMBOLS);
-        for i in 0..PAYLOAD_SYMBOLS {
-            let shift = 75 - 5 * i;
-            out.push(ALPHABET[((v >> shift) & 0x1F) as usize] as char);
-        }
-        // The check group is 20 bits = 4 symbols.
-        let c20 = ((self.check[0] as u32) << 12)
-            | ((self.check[1] as u32) << 4)
-            | (self.check[2] as u32 & 0x0F);
-        for i in 0..CHECK_SYMBOLS {
-            out.push(ALPHABET[((c20 >> (15 - 5 * i)) & 0x1F) as usize] as char);
-        }
-        out
+        render_groups(&self.payload, &self.check)
     }
 
     /// Parse a printed id. Case-insensitive, tolerates `-` and whitespace, maps

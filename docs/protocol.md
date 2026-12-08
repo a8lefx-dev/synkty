@@ -195,6 +195,22 @@ Rules, enforced at decode and again every time the payload is handed back:
   man-in-the-middle gets exactly one guess per handshake.
 - On success each side sends its `DeviceRecord`, sealed with the PAKE-derived key, and both
   display the other's fingerprint for a human confirmation.
+
+  **The fingerprint is specified, not left to the interface.** It is 20 symbols in five groups of
+  four: 80 bits of `BLAKE3("synkty/fingerprint/v1" ‖ payload_bytes)` plus a 20-bit check group
+  derived from `BLAKE3("synkty/fingerprint-check/v1" ‖ payload)`, rendered in the same Crockford
+  alphabet, grouping and check-group derivation as a device id (§1.2). `payload_bytes` is the
+  **canonical postcard encoding of the `DeviceRecord` payload**, not the envelope: the signature is
+  deterministic over the payload, so hashing it too would add no strength and would tie a value
+  people read aloud to an encoding decision made elsewhere.
+
+  It is **not the device id.** An id names the signing key (§1.2), so it cannot notice a record whose
+  name, `x25519_pub` or `key_epoch` was swapped — and those are exactly the fields a person is being
+  asked to vouch for. Every field of the record moves the fingerprint.
+
+  Both sides compute the fingerprint from the record they **actually received**, and each human reads
+  the other's aloud. On any mismatch the pairing aborts and nothing is written to the trust file: a
+  mismatch is a refusal, never a warning.
 - The code is single-use and expires after 10 minutes.
 - M0 transport: a direct TCP connection on the LAN, or loopback for the demo. The PAKE and
   record exchange are transport-agnostic; the relay arrives at M3 and changes nothing here.
