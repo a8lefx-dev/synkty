@@ -117,6 +117,13 @@ def scenario_2():
     rc, offer_out = finish(proc)
     print(f"\n-- offer side\n{offer_out.rstrip()}\n[exit {rc}]")
     assert c == 0 and rc == 0
+    # The line 0.1.0-27 asks for, in its exact shape, on both terminals.
+    pattern = re.compile(r"^PAIR ok peer=(\S+) record_verified=true vault_member=false$")
+    join_line = [l for l in out.splitlines() if l.startswith("PAIR ok")]
+    offer_line = [l for l in offer_out.splitlines() if l.startswith("PAIR ok")]
+    assert join_line and pattern.match(join_line[-1]), out
+    assert offer_line and pattern.match(offer_line[-1]), offer_out
+    print(f"\nsummary line (join)  {join_line[-1]}\nsummary line (offer) {offer_line[-1]}")
     for config, label in ((A, "A"), (B, "B")):
         c, out = run("devices", "--config", config)
         print(f"\n$ synkty devices --config {label}\n{out}")
