@@ -9,8 +9,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use synkty_identity::access::{authorise, AccessError, AccessRequest};
 use synkty_identity::fingerprint::Fingerprint;
+use synkty_identity::membership::{MembershipSet, SignedMembership};
 use synkty_identity::pairing::{JoinerHandshake, Offer, OffererHandshake, PairCode, PairSession};
+use synkty_identity::role::Op;
 use synkty_identity::{
     revocation, DeviceId, DeviceKey, DeviceRecord, EncryptionKey, RevocationList, SignedGrant,
     SignedRecord, SignedRevocations,
@@ -89,6 +92,10 @@ impl Config {
 
     fn revocation_path(&self) -> PathBuf {
         self.dir.join("revocations.bin")
+    }
+
+    fn memberships_path(&self) -> PathBuf {
+        self.dir.join("memberships.bin")
     }
 
     /// When this identity was created. Part of every record it signs, so it is written once and
@@ -178,6 +185,55 @@ fn save_trust(config: &Config, entries: &[SignedRecord]) -> Result<(), String> {
         .collect::<Result<_, _>>()?;
     let bytes = postcard::to_stdvec(&encoded).map_err(|e| e.to_string())?;
     fs::write(config.trust_path(), bytes).map_err(|e| e.to_string())
+}
+
+/// May this key act as a grantor here? **The one place that decides**, because
+/// `MembershipSet::admit` takes the decision as a closure and a caller passing `|_| true` would
+/// defeat admission's grantor check entirely.
+///
+/// This device is trusted by itself. That is not a loophole, it is the genesis path: §1.11 has a
+/// device found a vault before it has paired with anyone, and founding is a self-grant whose
+/// grantor is the founder. The trust file holds *other* devices, so without this clause no device
+/// could ever create its first record.
+fn trusted(trust: &[SignedRecord], own: &[u8; 32], key: &[u8; 32]) -> bool {
+    if key == own {
+        return true;
+    }
+    trust
+        .iter()
+        .filter_map(|entry| entry.payload().ok())
+        .any(|record| record.pubkey == *key)
+}
+
+/// Load this device's membership records, admitting each against the trust file. A record that
+/// fails admission is skipped rather than aborting the load: the set is a local view, and one bad
+/// file should not make every other membership unusable. The count is reported by the caller.
+fn load_memberships(
+    config: &Config,
+    trust: &[SignedRecord],
+    own: &[u8; 32],
+) -> (MembershipSet, usize, usize) {
+    let mut set = MembershipSet::new();
+    let bytes = match fs::read(config.memberships_path()) {
+        Ok(bytes) => bytes,
+        Err(_) => return (set, 0, 0),
+    };
+    let encoded: Vec<Vec<u8>> = match postcard::from_bytes(&bytes) {
+        Ok(encoded) => encoded,
+        Err(_) => return (set, 0, 0),
+    };
+    let (mut admitted, mut refused) = (0, 0);
+    for item in encoded {
+        let Ok(record) = SignedMembership::decode(&item) else {
+            refused += 1;
+            continue;
+        };
+        match set.admit(&record, |key| trusted(trust, own, key)) {
+            Ok(_) => admitted += 1,
+            Err(_) => refused += 1,
+        }
+    }
+    (set, admitted, refused)
 }
 
 fn load_revocations(config: &Config, key: &DeviceKey) -> SignedRevocations {
@@ -685,6 +741,115 @@ fn pair_join(
     }
 }
 
+/// Options for `vault check`.
+struct VaultOptions {
+    vault: String,
+    path: String,
+    op: Op,
+}
+
+impl VaultOptions {
+    fn parse(args: &[&str]) -> Result<Self, String> {
+        let mut vault = None;
+        let mut path = None;
+        let mut op = None;
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value.to_string())),
+                None => (*arg, None),
+            };
+            let mut value = || -> Result<String, String> {
+                inline
+                    .clone()
+                    .or_else(|| iter.next().map(|v| (*v).to_string()))
+                    .ok_or_else(|| format!("{flag} needs a value"))
+            };
+            match flag {
+                "--vault" => vault = Some(value()?),
+                "--path" => path = Some(value()?),
+                "--op" => {
+                    let text = value()?;
+                    op = Some(
+                        Op::from_name(&text)
+                            .ok_or_else(|| format!("--op takes one of read, write, append, move, delete, administer (got {text})"))?,
+                    );
+                }
+                other => return Err(format!("vault check does not take {other}")),
+            }
+        }
+        Ok(VaultOptions {
+            vault: vault.ok_or("vault check needs --vault <32 hex characters>")?,
+            path: path.ok_or("vault check needs --path <path inside the vault>")?,
+            op: op.unwrap_or(Op::Read),
+        })
+    }
+}
+
+fn parse_vault_id(text: &str) -> Result<[u8; 16], String> {
+    let bytes: Result<Vec<u8>, _> = (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2).unwrap_or("zz"), 16))
+        .collect();
+    let bytes = bytes.map_err(|_| format!("--vault is not hex: {text}"))?;
+    bytes.try_into().map_err(|_| {
+        format!(
+            "--vault must be 32 hex characters (16 bytes), got {}",
+            text.len()
+        )
+    })
+}
+
+fn vault_check(config: &Config, options: &VaultOptions) -> Result<ExitCode, String> {
+    let vault_id = parse_vault_id(&options.vault)?;
+    let key = load_key(config)?;
+    let trust = load_trust(config);
+    let (set, admitted, refused) = load_memberships(config, &trust, &key.pubkey());
+    println!(
+        "memberships  {admitted} admitted, {refused} refused ({})",
+        config.memberships_path().display()
+    );
+
+    let request = AccessRequest {
+        vault_id: &vault_id,
+        member: &key.pubkey(),
+        path: &options.path,
+        op: options.op,
+    };
+    match authorise(&set, &request) {
+        Ok(role) => {
+            println!(
+                "ACCESS ok role={} op={} path={}",
+                synkty_identity::role::role_from_wire(role)
+                    .map(|r| match r {
+                        synkty_identity::Role::Owner => "owner",
+                        synkty_identity::Role::Writer => "writer",
+                        synkty_identity::Role::Reader => "reader",
+                    })
+                    .unwrap_or("unknown"),
+                options.op.name(),
+                options.path
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            println!(
+                "ACCESS refused reason={} vault={} member={} op={} path={}",
+                err.reason(),
+                hex(&vault_id),
+                key.device_id().display(),
+                options.op.name(),
+                options.path
+            );
+            // The long form on stderr, so the summary line stays greppable and the reason stays
+            // readable to a person.
+            eprintln!("synkty: {err}");
+            let _ = matches!(err, AccessError::NotAMember { .. });
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
 fn usage() -> String {
     [
         "synkty — local-first notes and file sync",
@@ -699,6 +864,8 @@ fn usage() -> String {
         "  synkty devices                list devices trusted by this one",
         "  synkty devices add <id> <name>  trust a device after comparing fingerprints",
         "  synkty devices revoke <id>    stop trusting a device, and write the signed record",
+        "  synkty vault check --vault <hex> --path <path> [--op read]",
+        "                                decide whether this device may act on a vault path",
         "  synkty pair offer --listen <addr>  show a six-word code and wait for one other device",
         "  synkty pair join <addr> --code <six words>  join that offer, then confirm the fingerprint",
         "                                both commands take --name <label> and --confirm <fingerprint>",
@@ -876,6 +1043,10 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             println!("ops          {:#04x}", grant.ops);
             println!("valid        {} .. {}", grant.issued_at, grant.expires_at);
             Ok(ExitCode::SUCCESS)
+        }
+        ["vault", "check", rest @ ..] => {
+            let options = VaultOptions::parse(rest)?;
+            vault_check(&config, &options)
         }
         ["pair", "offer", rest @ ..] => {
             let options = PairOptions::parse(rest)?;

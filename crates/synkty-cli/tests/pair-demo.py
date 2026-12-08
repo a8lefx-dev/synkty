@@ -131,6 +131,21 @@ def scenario_2():
     return sha(os.path.join(A, "devices.bin")), sha(os.path.join(B, "devices.bin"))
 
 
+def scenario_4():
+    print("\n=== 4. a paired device still cannot read a vault (0.1.0-17) ===")
+    vault = "11" * 16  # 16 bytes: the size §1.11 and ADR 0010 fix
+    for config, label in ((A, "A"), (B, "B")):
+        # Both sides paired with each other in scenario 2 and hold each other's record.
+        c, out = run("devices", "--config", config)
+        assert "trusted" in out, out
+        c, out = run("vault", "check", "--config", config, "--vault", vault,
+                     "--path", "notes/today.md", "--op", "read")
+        print(f"$ synkty vault check --config {label} --vault {vault} --path notes/today.md --op read\n{out}\n[exit {c}]")
+        assert c != 0, "a paired device must not be able to read"
+        assert "ACCESS refused reason=not_a_member" in out, out
+    print("\nboth devices are trusted, and neither holds a membership record: refused, not allowed")
+
+
 def scenario_3(before):
     print("\n=== 3. a mismatched fingerprint aborts and writes nothing ===")
     fa, fb = fingerprint(A, NAME_A), fingerprint(B, NAME_B)
@@ -153,4 +168,5 @@ if __name__ == "__main__":
     scenario_1()
     before = scenario_2()
     scenario_3(before)
-    print("\nALL THREE SCENARIOS PASSED")
+    scenario_4()
+    print("\nALL FOUR SCENARIOS PASSED")
