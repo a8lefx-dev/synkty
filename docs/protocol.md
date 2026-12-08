@@ -453,6 +453,74 @@ silent tie-break, because each of those hides a fork instead of reporting it.
 
 ---
 
+### 1.12 Offline owner recovery record
+
+Wrapping (§1.5, ADR 0011) moves a vault key between members and is one-way. If every device holding a
+vault key is lost, the key is gone — so a vault needs one copy that survives the machines: a record
+sealed under material written on paper.
+
+**The promise is narrow and the narrowness is the design.** Recovery returns the **vault key**: not a
+membership record, not a role, not trust in any device. A recovered machine holds the key and still
+reads `not_a_member` from `access::authorise` (§1.11) until an owner signs a membership record for it.
+Material that minted authority would be paper a thief could spend.
+
+```
+RecoveryRecord {        // payload; version and kind come from the envelope (§1.3)
+  vault_id: [u8; 16],   // the vault this record opens
+  nonce:    [u8; 12],   // fresh per record
+  sealed:   [u8; 32],   // the vault key, sealed
+  tag:      [u8; 16],   // ChaCha20-Poly1305 tag
+}
+```
+
+Kind `0x06`, signed by the device that wrote it.
+
+- **Material is 32 bytes, shown as twenty-four BIP39 English words** — 256 bits plus an 8-bit SHA-256
+  checksum, using the wordlist already vendored for pairing (§1.7). The checksum exists so a
+  transcription error is caught as `checksum` rather than surfacing later as "the record would not
+  open", which is the one message this design cannot make more specific.
+- **The material is never stored and never transmitted.** It is used to derive a key and dropped. A
+  phrase kept anywhere on the machine is a phrase that can be stolen by copying a file.
+- **A record is not a capability and must not be synced.** The sync layer refuses kind `0x06`: a
+  record that travels is an encrypted vault key in a stranger's log, and the whole point of paper is
+  that it is somewhere the network is not.
+
+Derivation, with `‖` as concatenation of raw bytes:
+
+```
+key   = BLAKE3::derive_key("synkty/recover/v1", material ‖ vault_id)
+nonce = 96 random bits, fresh per record
+aad   = version ‖ vault_id                                        (17 bytes)
+```
+
+- The material and the `vault_id` are both in the KDF, so one phrase cannot be replayed against a
+  different vault by someone holding it, and the AAD binds the same label into the tag.
+- The nonce is **random, not derived**, because unlike §1.5's wrap there is no per-message ephemeral
+  secret to derive it from and the material is long-lived. A 96-bit random nonce is safe for far
+  fewer than 2^32 records under one material; a vault re-seals a handful of times in its life, and
+  re-sealing reuses the vault key rather than minting a second one.
+- `version` is in the AAD, so a later layout change fails to open instead of being reinterpreted.
+
+**Refusals.** `words` (not twenty-four, or a word outside the list), `checksum` (twenty-four real
+words that do not add up), `material` for every failure of the seal itself — wrong words, wrong vault,
+tampered payload — because distinguishing them is an oracle. A decoder refusal (`not_a_recovery_record`)
+covers version, kind, trailing bytes and payload shape, as everywhere else (§1.3).
+
+**The signature is provenance, and nothing reads it to open.** It records which device wrote the
+record and lets the file decode through the one envelope. Recovery deliberately never verifies it: the
+words are the only way in, so the record still recovers after that device is lost or revoked, which is
+the case recovery exists for.
+
+**Recovery runs offline, and "offline" is structural.** Two halves, both required: the operator passes
+an explicit offline flag, and no daemon lock exists for the vault. The implementation module contains
+no networking symbols, and a source-scanning test fails the build if one appears — a recovery path that
+can reach a peer is a paper credential with a network attack surface, whatever the flag says.
+
+`BLAKE3(vault_key)[0..16]` in hex, rendered as `key_fingerprint`, is printed by both the sealing and the
+recovering command so two machines can agree on "same key" without either printing the key.
+
+---
+
 ## 2. Sync (M1, not yet specified)
 
 Folder manifest, block sizing, resumption, placeholders.

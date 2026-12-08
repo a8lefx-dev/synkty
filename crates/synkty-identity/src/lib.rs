@@ -20,6 +20,7 @@ pub mod fingerprint;
 pub mod membership;
 pub mod pairing;
 pub mod path;
+pub mod recovery;
 pub mod revocation;
 pub mod role;
 pub mod wordlist;
@@ -112,6 +113,12 @@ pub const KIND_REVOCATION: u8 = 0x03;
 pub const KIND_MEMBERSHIP: u8 = 0x04;
 /// One revocation record, per target. `0x03` stays the snapshot list.
 pub const KIND_REVOCATION_RECORD: u8 = 0x05;
+/// An owner recovery record: a vault key sealed under words that live on paper. §1.12.
+///
+/// The sync layer must refuse to transmit this kind. A recovery record that travels is an
+/// encrypted vault key in a stranger's log, and the whole point of the words is that they are
+/// somewhere the network is not.
+pub const KIND_RECOVERY_RECORD: u8 = 0x06;
 
 /// Largest payload an envelope will accept. Revocation lists are the only object that
 /// grows, at 32 bytes per device: 64 KiB is 2,048 devices, far past any M0 vault, and
