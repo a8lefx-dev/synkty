@@ -15,6 +15,7 @@
 //! its consequences are recorded in `docs/decisions/0002-signed-envelope.md`.
 
 pub mod clock;
+pub mod membership;
 pub mod path;
 pub mod revocation;
 
@@ -753,7 +754,10 @@ pub enum RecordError {
     NameControl,
     WrongKind,
     EnvelopeVersion(u8),
-    KindMismatch { expected: u8, got: u8 },
+    KindMismatch {
+        expected: u8,
+        got: u8,
+    },
     Suite(u8),
     PayloadTooLarge(usize),
     TrailingBytes(usize),
@@ -769,8 +773,37 @@ pub enum RecordError {
     RevocationSerialZero,
     RevocationTargetZero,
     RevocationReason(u8),
-    RevocationStale { serial: u64, high_water: u64 },
-    RevocationGap { serial: u64, expected: u64 },
+    RevocationStale {
+        serial: u64,
+        high_water: u64,
+    },
+    RevocationGap {
+        serial: u64,
+        expected: u64,
+    },
+    /// §1.11: `0x00` is "not stated" and is not a role; anything outside 0x01..=0x03 is refused at
+    /// decode rather than defaulted or clamped.
+    UnknownRole(u8),
+    /// §1.11 rule 2: the grantor does not hold owner for this vault in the local view.
+    MembershipNotOwner {
+        grantor: [u8; 32],
+    },
+    /// §1.11 rule 1: the grantor's key is not a device this peer trusts.
+    UntrustedGrantor {
+        grantor: [u8; 32],
+    },
+    /// An empty vault admits exactly one self-grant (§1.11 genesis), and this record is not it.
+    MembershipGenesis,
+    /// §1.11 rule 3: an epoch at or below the one held is a replay, not a new grant.
+    MembershipStale {
+        epoch: u64,
+        held: u64,
+    },
+    /// §1.11 rule 4: two different records at one epoch. The held one stays; an owner must issue
+    /// `epoch + 1`.
+    MembershipFork {
+        epoch: u64,
+    },
     Encode(String),
     Decode(String),
 }
@@ -825,6 +858,30 @@ impl std::fmt::Display for RecordError {
             RecordError::RevocationGap { serial, expected } => write!(
                 f,
                 "revocation serial {serial} skips {expected}: ask for the snapshot"
+            ),
+            RecordError::UnknownRole(role) => write!(f, "unknown membership role {role:#04x}"),
+            RecordError::MembershipNotOwner { grantor } => write!(
+                f,
+                "grantor {:?} does not own this vault",
+                DeviceId::for_key(grantor)
+            ),
+            RecordError::UntrustedGrantor { grantor } => write!(
+                f,
+                "grantor {:?} is not a device this peer trusts",
+                DeviceId::for_key(grantor)
+            ),
+            RecordError::MembershipGenesis => {
+                write!(
+                    f,
+                    "an empty vault admits only a self-granted owner at epoch 1"
+                )
+            }
+            RecordError::MembershipStale { epoch, held } => {
+                write!(f, "membership epoch {epoch} is not above the held {held}")
+            }
+            RecordError::MembershipFork { epoch } => write!(
+                f,
+                "two membership records claim epoch {epoch}; the held one stays"
             ),
             RecordError::Encode(e) => write!(f, "cannot encode: {e}"),
             RecordError::Decode(e) => write!(f, "cannot decode: {e}"),
