@@ -72,8 +72,10 @@ buy nothing.
   may compare them across devices.
 - 16-byte `vault_id` keeps `Grant` and `Membership` on one size; the wrap record (ADR 0011) inherits
   it.
-- A membership record is 98 bytes of payload rather than 54: 44 more bytes per grant, in exchange for
-  naming a key directly and needing no id lookup before a role comparison.
+- A membership record names a 32-byte key where the draft named a 10-byte id: 22 more payload bytes
+  per device field, 44 for the record, in exchange for binding the key directly and needing no id
+  lookup before a role comparison. The payload is 87 bytes for the §1.9 vector and is not a
+  constant — `epoch` and `issued_at` are varints — so nothing may assume its length.
 - The frozen membership vector Prin produced from the 10-byte draft is void; he re-derives it from the
   text that names keys, and the two encoders must agree before 0.1.0-22 freezes anything.
 - Nothing here constrains M0, which has no vault record at all (§1.5).
