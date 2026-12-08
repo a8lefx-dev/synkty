@@ -155,27 +155,36 @@ Explicitly absent: a project-operated public relay, free-tier accounts, payments
 
 Dates: Mon 2027-03-15 through Sun 2027-04-11.
 
-Scope: Enforce agent-owned keys and least-privilege grants in the daemon, add versioned local stdio MCP, concurrency preconditions, resource quotas, cancellation on revocation, JSONL audit export, and independently verifiable log proofs.
+Scope: Enforce agent-owned keys and least-privilege grants in the daemon, add versioned local stdio MCP, concurrency preconditions, resource quotas, cancellation on revocation, byte-naming citations on search and read, JSONL audit export, and independently verifiable log proofs.
 
 Demo:
 
 ```
 $ synkty --vault /tmp/v log prove inbox/task.md | synkty log verify-proof
 PROOF ok author=indexer authority_chain=agent->grant->owner revoked_in_causal_past=false
+$ synkty --vault /tmp/v write inbox/task.md --dry-run
+PLAN operation=write path=inbox/task.md decision=allow precondition=absent changed=1 committed=false
 $ synkty-agent --stdio synkty-mcp --write ../outside.md
 DENIED code=path_outside_prefix operation=write committed=false
 $ synkty grant revoke <grant-id> && synkty-agent --stdio synkty-mcp --append inbox/task.md
 DENIED code=grant_revoked operation=append committed=false active_jobs_cancelled=true
 ```
 
+Result shapes — fixed in this phase, because an agent and a separate verifier both consume them:
+
+- **Dry run.** Every mutating verb and every mutating MCP tool accepts `--dry-run`. It resolves the call exactly as a real one would — canonical path, grant and role decision, content-hash precondition, quota — prints that resolution as one structured record (`PLAN operation=… path=… decision=allow|refuse code=… precondition=… changed=…`), and writes nothing: no log entry, no idempotency key consumed, no quota spent. Exit 0 means the same call, made now, would commit; a refusal exits non-zero carrying the same `code` the real call would return. A dry run that disagrees with the call that follows it is a defect in one of them, so the test runs both and compares.
+- **Citation.** A `search` or `read` result names bytes, not a row: `{ path, position, hash, range }`, where `position` is the log position of the entry that produced those bytes and `hash` is the content hash of exactly the range returned. A citation must stay checkable after the file changes — a reader holding the vault and the signed history can answer "were these the bytes at that position?" without trusting the caller. A result that cannot name its bytes (a derived row that no longer maps to a log entry) is omitted, never guessed.
+
 Exit criteria:
 
 - Every MCP read, search, write, append, move, delete, export, and status operation is authorized at admission and again at commit with canonical paths and the current deny set and key epoch.
 - Expected-content-hash preconditions, per-vault serialized commits, idempotency keys, dry-run, capability discovery, structured errors, and versioned schemas prevent lost read-modify-write updates.
+- A dry run and the call it describes agree on decision, code, canonical path and precondition across the path-traversal, revocation, quota and wrong-vault cases, and the dry run leaves the log, quota counters and idempotency keys untouched.
 - Path traversal, symlink race, separator, ADS, rename TOCTOU, expiration, skew, replay, wrong vault, revoked owner, every op bit, and scoped-query tests all fail closed.
 - Per-grant operation, byte, file-size, job, queue, and execution-time quotas are enforced and reported. Revocation cancels active jobs and cached capabilities without erasing valid history.
 - Grant default expiry is 24 hours, maximum lifetime is seven days, and renewal or key rotation requires current owner authority with explicit overlap rules.
 - An independent verifier validates entries, checkpoints, grant chains, revocations, and single-file proofs from public records and documented bytes alone. Historical verification does not consult the current clock.
+- Every `search` and `read` result carries `{path, position, hash, range}`; a citation still resolves against signed history after the file is modified, moved, deleted and restored, and a result whose bytes cannot be named is omitted rather than returned unattributed.
 
 First new user ability: let an agent perform bounded vault work through MCP, inspect exactly what it did, prove the authority chain offline, and stop it immediately.
 
