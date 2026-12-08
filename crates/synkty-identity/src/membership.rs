@@ -13,13 +13,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::role::{permits_wire, role_from_wire, Op};
 use crate::{DeviceKey, Payload, RecordError, Signed, KIND_MEMBERSHIP};
 
 /// Roles. `0x00` is "not stated" and is not a role; anything outside these three is refused at
-/// decode, exactly as an unknown op bit is refused in §1.5.
-pub const ROLE_OWNER: u8 = 0x01;
-pub const ROLE_WRITER: u8 = 0x02;
-pub const ROLE_READER: u8 = 0x03;
+/// decode, exactly as an unknown op bit is refused in §1.5. The values live in [`crate::role`],
+/// where the matrix that reads them lives too.
+pub use crate::role::{ROLE_OWNER, ROLE_READER, ROLE_WRITER};
 
 /// One signed membership record: `Signed<Membership>`.
 pub type SignedMembership = Signed<Membership>;
@@ -95,11 +95,10 @@ impl Payload for Membership {
 
 /// `0x01`/`0x02`/`0x03`, or a decode error. Not a default, not a clamp: an unknown role would
 /// otherwise be readable as "some rights" by one implementation and "none" by another.
+///
+/// Delegates to [`role_from_wire`] so the table of roles exists once ([`crate::role`]).
 pub fn validate_role(role: u8) -> Result<(), RecordError> {
-    match role {
-        ROLE_OWNER | ROLE_WRITER | ROLE_READER => Ok(()),
-        other => Err(RecordError::UnknownRole(other)),
-    }
+    role_from_wire(role).map(|_| ())
 }
 
 /// What [`MembershipSet::admit`] did with a record.
@@ -142,8 +141,12 @@ impl MembershipSet {
     }
 
     /// Rule 2's question, asked of the local view: does this key own this vault?
+    ///
+    /// "Owns" is rule 6's `administer`, asked at the choke point — not a comparison here, so
+    /// granting cannot drift away from the matrix.
     pub fn is_owner(&self, vault_id: &[u8; 16], key: &[u8; 32]) -> bool {
-        self.role(vault_id, key) == Some(ROLE_OWNER)
+        self.role(vault_id, key)
+            .is_some_and(|role| permits_wire(role, Op::Administer))
     }
 
     pub fn len(&self) -> usize {
@@ -187,10 +190,11 @@ impl MembershipSet {
 
         let bytes = record.encode()?;
 
-        // Rule 2, with genesis as its single exception.
+        // Rule 2, with genesis as its single exception. "Is an owner" is rule 6's `administer`,
+        // asked at the choke point rather than compared here.
         if self.members_in(&incoming.vault_id) == 0 {
             let is_genesis = incoming.granted_by == incoming.member
-                && incoming.role == ROLE_OWNER
+                && permits_wire(incoming.role, Op::Administer)
                 && incoming.epoch == 1;
             if !is_genesis {
                 return Err(RecordError::MembershipGenesis);
