@@ -33,8 +33,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: python3 .github/scripts/check-doc-links.py
       - run: cargo test --workspace
-
- conformance:
+      
+  conformance:
     name: conformance
     runs-on: ubuntu-latest
     steps:
