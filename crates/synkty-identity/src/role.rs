@@ -65,6 +65,33 @@ impl Op {
     /// Every op that carries a grant bit, in bit order. Tests use it to prove the table is
     /// complete; `Administer` is absent because it has no bit to carry.
     pub const GRANTABLE: [Op; 5] = [Op::Read, Op::Write, Op::Append, Op::Move, Op::Delete];
+
+    /// The name an operator types and a refusal prints. One spelling per operation, so a message
+    /// and a `--op` argument cannot disagree.
+    pub fn name(self) -> &'static str {
+        match self {
+            Op::Read => "read",
+            Op::Write => "write",
+            Op::Append => "append",
+            Op::Move => "move",
+            Op::Delete => "delete",
+            Op::Administer => "administer",
+        }
+    }
+
+    /// Parse a typed operation. `None` for anything else — a command line that accepted a
+    /// near-miss would decide an operation nobody wrote.
+    pub fn from_name(text: &str) -> Option<Self> {
+        match text {
+            "read" => Some(Op::Read),
+            "write" => Some(Op::Write),
+            "append" => Some(Op::Append),
+            "move" => Some(Op::Move),
+            "delete" => Some(Op::Delete),
+            "administer" | "admin" => Some(Op::Administer),
+            _ => None,
+        }
+    }
 }
 
 /// Does this role, on its own, permit this operation? §1.11 rule 6's table.
@@ -133,6 +160,20 @@ pub fn role_from_wire(role: u8) -> Result<Role, RecordError> {
         ROLE_WRITER => Ok(Role::Writer),
         ROLE_READER => Ok(Role::Reader),
         other => Err(RecordError::UnknownRole(other)),
+    }
+}
+
+/// The name of a wire role, or `None` for a value this build does not know.
+///
+/// Naming lives here for the same reason deciding does: a `match` on role variants anywhere else
+/// is a second map, and the scan test in `tests/role_matrix.rs` refuses one — it caught exactly
+/// this when the access module first tried to name the role in its own refusal message.
+pub fn role_wire_name(role: u8) -> Option<&'static str> {
+    match role {
+        ROLE_OWNER => Some("owner"),
+        ROLE_WRITER => Some("writer"),
+        ROLE_READER => Some("reader"),
+        _ => None,
     }
 }
 

@@ -14,6 +14,7 @@
 //! bytes *before* the signature field, so a verifier never re-encodes. The decision and
 //! its consequences are recorded in `docs/decisions/0002-signed-envelope.md`.
 
+pub mod access;
 pub mod clock;
 pub mod fingerprint;
 pub mod membership;
@@ -24,6 +25,7 @@ pub mod role;
 pub mod wordlist;
 pub mod wrapping;
 
+pub use access::{authorise, AccessError, AccessRequest};
 pub use fingerprint::{confirm_fingerprint, Fingerprint, PairError, ParseFingerprintError};
 pub use role::{permits, permits_wire, permits_with_grant, role_from_wire, role_to_wire, Op, Role};
 
