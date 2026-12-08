@@ -211,6 +211,30 @@ Rules, enforced at decode and again every time the payload is handed back:
   Both sides compute the fingerprint from the record they **actually received**, and each human reads
   the other's aloud. On any mismatch the pairing aborts and nothing is written to the trust file: a
   mismatch is a refusal, never a warning.
+
+  **The word list is named, not implied.** It is **BIP39 English**, vendored at
+  `crates/synkty-identity/assets/bip39-english.txt` and pinned by SHA-256
+  (`2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda`): two implementations must
+  produce the same six words for the same entropy, and "some 2048-word list" does not buy that. BIP 39
+  is MIT-licensed, which is why the file can be vendored. A word matches exactly — case and
+  surrounding punctuation are tolerated, a near-miss is refused rather than resolved to a neighbour,
+  because resolving one is how two people end up confirming different codes.
+
+  **66 bits is half the argument, not all of it.** `2048^6 = 2^66` bounds an *offline* attack on a
+  recorded handshake; SPAKE2 is what forbids one. The two are chosen together: a longer code without
+  the PAKE still leaks to a passive listener, and a PAKE under a short code is one guess per
+  handshake. So the code is never transmitted, never logged, and never stored after use.
+
+  **Derivations.** The PAKE password is `BLAKE3::derive_key("synkty/pair-code/v1", words)` over the
+  six canonical words joined by single spaces. The record-sealing key is
+  `BLAKE3::derive_key("synkty/pair-seal/v1", pake_key)`; records are sealed with ChaCha20-Poly1305
+  under that key, a random 12-byte nonce, and `synkty/pair/v1` as additional data.
+
+  **Single use is state, not a timestamp.** Taking the code consumes the offer even if the handshake
+  then fails, so an attacker who aborts an exchange does not get a fresh guess at the same code.
+
+  **The code is a secret with a ten-minute life.** It never appears in `Debug`, in an error message
+  or in a log line; a diagnostic that prints it is a pairing leaked.
 - The code is single-use and expires after 10 minutes.
 - M0 transport: a direct TCP connection on the LAN, or loopback for the demo. The PAKE and
   record exchange are transport-agnostic; the relay arrives at M3 and changes nothing here.

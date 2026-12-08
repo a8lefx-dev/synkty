@@ -4,14 +4,16 @@
 //! next commit; see `docs/protocol.md` §1.7.
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use synkty_identity::fingerprint::Fingerprint;
+use synkty_identity::pairing::{JoinerHandshake, Offer, OffererHandshake, PairCode, PairSession};
 use synkty_identity::{
-    revocation, DeviceId, DeviceKey, EncryptionKey, RevocationList, SignedGrant, SignedRecord,
-    SignedRevocations,
+    revocation, DeviceId, DeviceKey, DeviceRecord, EncryptionKey, RevocationList, SignedGrant,
+    SignedRecord, SignedRevocations,
 };
 
 /// Where this run keeps its files.
@@ -88,6 +90,12 @@ impl Config {
     fn revocation_path(&self) -> PathBuf {
         self.dir.join("revocations.bin")
     }
+
+    /// When this identity was created. Part of every record it signs, so it is written once and
+    /// never re-derived from the current clock.
+    fn created_path(&self) -> PathBuf {
+        self.dir.join("identity.created")
+    }
 }
 
 fn load_key(config: &Config) -> Result<DeviceKey, String> {
@@ -140,6 +148,10 @@ fn init_key(config: &Config) -> Result<(DeviceKey, EncryptionKey), String> {
     // purpose: rotating one must never rotate the other.
     let encryption = EncryptionKey::generate(1);
     write_secret(&enc_path, &encryption.encode())?;
+    // The record's `added_at` is this value, so a fingerprint stays the same from one pairing to
+    // the next. Deriving it from "now" would make every pairing produce a different fingerprint
+    // for the same device, which defeats the point of asking a human to compare one.
+    write_secret(&config.created_path(), unix_now().to_string().as_bytes())?;
     Ok((key, encryption))
 }
 
@@ -190,6 +202,23 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The identity's creation time, for a record's `added_at`. An `identity.created` written by an
+/// older build may be absent: the key file's mtime is the honest fallback, and a clock that cannot
+/// be read is 0 rather than a reason to refuse.
+fn record_time(config: &Config) -> i64 {
+    if let Ok(text) = fs::read_to_string(config.created_path()) {
+        if let Ok(seconds) = text.trim().parse::<i64>() {
+            return seconds;
+        }
+    }
+    fs::metadata(config.key_path())
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// Seconds since the Unix epoch, for `revoked_at`. A clock that cannot be read is not a reason
 /// to refuse the revocation: the serial orders the record, and the timestamp is only context.
 fn unix_now() -> i64 {
@@ -197,6 +226,421 @@ fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Options shared by `pair offer` and `pair join`.
+struct PairOptions {
+    listen: Option<String>,
+    code: Option<String>,
+    name: Option<String>,
+    confirm: Option<String>,
+}
+
+impl PairOptions {
+    /// `identity show` takes only `--name`: a fingerprint is over the record, and the record carries
+    /// the label, so the label has to be the one the pairing will use.
+    fn parse_identity(args: &[&str]) -> Result<Self, String> {
+        let mut options = PairOptions {
+            listen: None,
+            code: None,
+            name: None,
+            confirm: None,
+        };
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let value = arg
+                .strip_prefix("--name=")
+                .map(str::to_string)
+                .or_else(|| {
+                    if *arg == "--name" {
+                        iter.next().map(|value| (*value).to_string())
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| format!("identity show does not take {arg}"))?;
+            options.name = Some(value);
+        }
+        Ok(options)
+    }
+
+    fn parse(args: &[&str]) -> Result<Self, String> {
+        let mut options = PairOptions {
+            listen: None,
+            code: None,
+            name: None,
+            confirm: None,
+        };
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value.to_string())),
+                None => (*arg, None),
+            };
+            let mut value = || -> Result<String, String> {
+                inline
+                    .clone()
+                    .or_else(|| iter.next().map(|value| (*value).to_string()))
+                    .ok_or_else(|| format!("{flag} needs a value"))
+            };
+            match flag {
+                "--listen" => options.listen = Some(value()?),
+                "--code" => options.code = Some(value()?),
+                "--name" => options.name = Some(value()?),
+                "--confirm" => options.confirm = Some(value()?),
+                other => return Err(format!("pair does not take {other}")),
+            }
+        }
+        Ok(options)
+    }
+}
+
+// Frame tags. One byte of type, four of length: the handshake message and the sealed record are
+// different things and must never be read as each other.
+const TAG_PAKE: u8 = 0x01;
+const TAG_SEALED: u8 = 0x02;
+const TAG_REFUSED: u8 = 0x03;
+const TAG_CONFIRM_FAILED: u8 = 0x04;
+const TAG_OK: u8 = 0x05;
+
+fn send_frame(stream: &mut std::net::TcpStream, tag: u8, body: &[u8]) -> Result<(), String> {
+    let mut header = [0u8; 5];
+    header[0] = tag;
+    header[1..].copy_from_slice(&(body.len() as u32).to_be_bytes());
+    stream
+        .write_all(&header)
+        .and_then(|()| stream.write_all(body))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("the connection failed while writing: {e}"))
+}
+
+fn recv_frame(stream: &mut std::net::TcpStream) -> Result<(u8, Vec<u8>), String> {
+    let mut header = [0u8; 5];
+    stream
+        .read_exact(&mut header)
+        .map_err(|e| format!("the connection failed while reading: {e}"))?;
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len > 64 * 1024 {
+        return Err(format!("the other side sent a {len}-byte frame; refusing"));
+    }
+    let mut body = vec![0u8; len];
+    stream
+        .read_exact(&mut body)
+        .map_err(|e| format!("the connection ended mid-frame: {e}"))?;
+    Ok((header[0], body))
+}
+
+/// This device's record, signed by this device. The signature travels with it: the other side stores
+/// the bytes that arrived and verifies them, rather than signing on our behalf.
+fn own_record(config: &Config, name: &str) -> Result<(DeviceRecord, SignedRecord), String> {
+    let key = load_key(config)?;
+    let encryption = load_encryption(config)?;
+    let record = DeviceRecord::for_keys(&key, &encryption, name, record_time(config))
+        .map_err(|e| e.to_string())?;
+    let signed = SignedRecord::sign(&key, &record).map_err(|e| e.to_string())?;
+    Ok((record, signed))
+}
+
+/// The gate from §1.7, in one place: compare the fingerprint of the record that actually arrived
+/// against the one the human read out, and refuse on any difference.
+fn confirm_peer(
+    session: &PairSession,
+    received: &SignedRecord,
+    shown: &Fingerprint,
+    given: Option<&str>,
+) -> Result<String, String> {
+    let expected = match given {
+        Some(text) => Fingerprint::parse(text).map_err(|e| e.to_string())?,
+        None => {
+            println!("  fingerprint  {}", shown.display());
+            print!("  type the fingerprint shown on the other terminal: ");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            std::io::stdin()
+                .lock()
+                .read_line(&mut line)
+                .map_err(|e| format!("cannot read a confirmation: {e}"))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return Err("no fingerprint was typed".to_string());
+            }
+            Fingerprint::parse(trimmed).map_err(|e| e.to_string())?
+        }
+    };
+    session
+        .confirm(received, &expected)
+        .map_err(|e| e.to_string())?;
+    Ok(expected.display())
+}
+
+/// Add a peer's record to the trust file, replacing any earlier record from the same signer so the
+/// file holds one record per device.
+fn trust_add(config: &Config, record: &SignedRecord) -> Result<(), String> {
+    let mut trust = load_trust(config);
+    trust.retain(|entry| entry.signer() != record.signer());
+    trust.push(record.clone());
+    save_trust(config, &trust)
+}
+
+fn pair_offer(config: &Config, options: &PairOptions) -> Result<ExitCode, String> {
+    let name = options
+        .name
+        .clone()
+        .unwrap_or_else(|| "this device".to_string());
+    let (record, ours) = own_record(config, &name)?;
+    let our_fingerprint = Fingerprint::for_record(&record).map_err(|e| e.to_string())?;
+
+    let code = PairCode::generate();
+    let mut offer = Offer::new(code.clone(), unix_now());
+
+    let listen = options
+        .listen
+        .as_deref()
+        .ok_or("pair offer needs --listen <addr>")?;
+    let listener = std::net::TcpListener::bind(listen)
+        .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+
+    println!("this device  {}  {}", record.id().display(), record.name);
+    println!("fingerprint  {}", our_fingerprint.display());
+    println!("pairing code {}", code.to_words());
+    println!("valid for    600s");
+    println!("listening on {addr}");
+    println!(
+        "have the other device run:\n  synkty pair join {addr} --code \"{}\"",
+        code.to_words()
+    );
+
+    loop {
+        let (mut stream, peer) = listener
+            .accept()
+            .map_err(|e| format!("cannot accept a connection: {e}"))?;
+        println!("connection   from {peer}");
+
+        // The offer is spent the moment it is taken, before any handshake runs. An attempt that
+        // fails has therefore burnt the code, and the next connection is refused by the state.
+        let code = match offer.take(unix_now()) {
+            Ok(code) => code,
+            Err(err) => {
+                println!("  refused: {err}");
+                let _ = send_frame(&mut stream, TAG_REFUSED, err.to_string().as_bytes());
+                return Ok(ExitCode::FAILURE);
+            }
+        };
+
+        let (handshake, message) = OffererHandshake::start(&code);
+        send_frame(&mut stream, TAG_PAKE, &message)?;
+        let (tag, body) = recv_frame(&mut stream)?;
+        if tag != TAG_PAKE {
+            return Err(format!(
+                "expected a handshake message, got frame type {tag:#04x}"
+            ));
+        }
+        let session = match handshake.finish(&body) {
+            Ok(session) => session,
+            Err(err) => {
+                println!("  {err}");
+                println!("  the code is spent; any further attempt will be refused");
+                continue;
+            }
+        };
+
+        send_frame(
+            &mut stream,
+            TAG_SEALED,
+            &session.seal(&ours).map_err(|e| e.to_string())?,
+        )?;
+        let (tag, body) = recv_frame(&mut stream)?;
+        if tag != TAG_SEALED {
+            return Err(format!(
+                "expected a sealed record, got frame type {tag:#04x}"
+            ));
+        }
+        // SPAKE2 finishes on both sides even when the codes differ — it has no way to tell, that is
+        // the property that makes it safe against a passive listener. The difference surfaces here,
+        // when the record will not open under the key this code produced.
+        let theirs = match session.open(&body) {
+            Ok(theirs) => theirs,
+            Err(err) => {
+                println!("  {err}: the codes differ, or the exchange was cut");
+                println!("  the code is spent; any further attempt will be refused");
+                continue;
+            }
+        };
+        let their_record = theirs.payload().map_err(|e| e.to_string())?;
+        let their_fingerprint =
+            Fingerprint::for_record(&their_record).map_err(|e| e.to_string())?;
+        println!(
+            "paired with  {}  {}",
+            their_record.id().display(),
+            their_record.name
+        );
+
+        let our_verdict = confirm_peer(
+            &session,
+            &theirs,
+            &their_fingerprint,
+            options.confirm.as_deref(),
+        );
+
+        // The peer's verdict is read before ours is sent, so a mismatch on either side leaves both
+        // trust files untouched. One side writing a record the other refused is not a pairing.
+        let (peer_tag, peer_body) = recv_frame(&mut stream)?;
+        if peer_tag != TAG_OK && peer_tag != TAG_CONFIRM_FAILED {
+            return Err(format!(
+                "expected a confirmation, got frame type {peer_tag:#04x}"
+            ));
+        }
+        let peer_ok = peer_tag == TAG_OK;
+
+        match (our_verdict, peer_ok) {
+            (Ok(confirmed), true) => {
+                send_frame(&mut stream, TAG_OK, b"confirmed")?;
+                trust_add(config, &theirs)?;
+                println!("confirmed    {confirmed}");
+                println!(
+                    "trusted      {} (written to {})",
+                    their_record.id().display(),
+                    config.trust_path().display()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            (Ok(_), false) => {
+                let note = format!(
+                    "the other side refused the fingerprint: {}",
+                    String::from_utf8_lossy(&peer_body)
+                );
+                let _ = send_frame(&mut stream, TAG_CONFIRM_FAILED, note.as_bytes());
+                println!("  {note}");
+                println!("  nothing was written");
+                return Ok(ExitCode::FAILURE);
+            }
+            (Err(err), _) => {
+                let _ = send_frame(&mut stream, TAG_CONFIRM_FAILED, err.as_bytes());
+                println!("  {err}");
+                println!("  nothing was written");
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+    }
+}
+
+fn pair_join(
+    config: &Config,
+    addr: &str,
+    code_text: &str,
+    options: &PairOptions,
+) -> Result<ExitCode, String> {
+    let code = PairCode::parse(code_text).map_err(|e| e.to_string())?;
+    let name = options
+        .name
+        .clone()
+        .unwrap_or_else(|| "this device".to_string());
+    let (record, ours) = own_record(config, &name)?;
+    let our_fingerprint = Fingerprint::for_record(&record).map_err(|e| e.to_string())?;
+
+    println!("this device  {}  {}", record.id().display(), record.name);
+    println!("fingerprint  {}", our_fingerprint.display());
+
+    let mut stream =
+        std::net::TcpStream::connect(addr).map_err(|e| format!("cannot reach {addr}: {e}"))?;
+    let (tag, body) = recv_frame(&mut stream)?;
+    if tag == TAG_REFUSED {
+        println!("the other side refused: {}", String::from_utf8_lossy(&body));
+        return Ok(ExitCode::FAILURE);
+    }
+    if tag != TAG_PAKE {
+        return Err(format!(
+            "expected a handshake message, got frame type {tag:#04x}"
+        ));
+    }
+
+    let (handshake, message) = JoinerHandshake::start(&code);
+    send_frame(&mut stream, TAG_PAKE, &message)?;
+    let session = match handshake.finish(&body) {
+        Ok(session) => session,
+        Err(err) => {
+            println!("  {err}");
+            println!(
+                "  the other side will refuse this code from now on: it was spent on this attempt"
+            );
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+
+    send_frame(
+        &mut stream,
+        TAG_SEALED,
+        &session.seal(&ours).map_err(|e| e.to_string())?,
+    )?;
+    let (tag, body) = recv_frame(&mut stream)?;
+    if tag != TAG_SEALED {
+        return Err(format!(
+            "expected a sealed record, got frame type {tag:#04x}"
+        ));
+    }
+    let theirs = match session.open(&body) {
+        Ok(theirs) => theirs,
+        Err(err) => {
+            println!("  {err}: the key this code produced does not open the record");
+            println!("  the codes differ, and the offer is spent — ask for a new code");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let their_record = theirs.payload().map_err(|e| e.to_string())?;
+    let their_fingerprint = Fingerprint::for_record(&their_record).map_err(|e| e.to_string())?;
+    println!(
+        "paired with  {}  {}",
+        their_record.id().display(),
+        their_record.name
+    );
+
+    let ours_confirmed = confirm_peer(
+        &session,
+        &theirs,
+        &their_fingerprint,
+        options.confirm.as_deref(),
+    );
+
+    // Send this side's verdict first, then read the other's: a pairing where only one device
+    // confirmed is not a pairing, and this side must not write a record the other side refused.
+    match &ours_confirmed {
+        Ok(_) => send_frame(&mut stream, TAG_OK, b"confirmed")?,
+        Err(err) => send_frame(&mut stream, TAG_CONFIRM_FAILED, err.as_bytes())?,
+    }
+    let (tag, body) = recv_frame(&mut stream)?;
+    let theirs_confirmed = tag == TAG_OK;
+    if !theirs_confirmed && tag != TAG_CONFIRM_FAILED {
+        return Err(format!(
+            "expected a confirmation, got frame type {tag:#04x}"
+        ));
+    }
+
+    match (ours_confirmed, theirs_confirmed) {
+        (Ok(confirmed), true) => {
+            trust_add(config, &theirs)?;
+            println!("confirmed    {confirmed}");
+            println!(
+                "trusted      {} (written to {})",
+                their_record.id().display(),
+                config.trust_path().display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        (Ok(_), false) => {
+            println!(
+                "  the other side refused the fingerprint: {}",
+                String::from_utf8_lossy(&body)
+            );
+            println!("  nothing was written");
+            Ok(ExitCode::FAILURE)
+        }
+        (Err(err), _) => {
+            println!("  {err}");
+            println!("  nothing was written");
+            Ok(ExitCode::FAILURE)
+        }
+    }
 }
 
 fn usage() -> String {
@@ -213,10 +657,14 @@ fn usage() -> String {
         "  synkty devices                list devices trusted by this one",
         "  synkty devices add <id> <name>  trust a device after comparing fingerprints",
         "  synkty devices revoke <id>    stop trusting a device, and write the signed record",
+        "  synkty pair offer --listen <addr>  show a six-word code and wait for one other device",
+        "  synkty pair join <addr> --code <six words>  join that offer, then confirm the fingerprint",
+        "                                both commands take --name <label> and --confirm <fingerprint>",
         "  synkty grant show <file>      print the rights a grant file carries",
         "  synkty help                   print this list",
         "",
-        "M0 surface. No pairing handshake yet: see docs/protocol.md §1.7.",
+        "Pairing: the code is read aloud, never sent; the fingerprint is typed, never assumed.",
+        "See docs/protocol.md §1.7.",
     ]
     .join("\n")
 }
@@ -252,10 +700,20 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        ["identity", "show"] => {
+        ["identity", "show", rest @ ..] => {
+            let options = PairOptions::parse_identity(rest)?;
+            let name = options.name.unwrap_or_else(|| "this device".to_string());
             let key = load_key(&config)?;
             let encryption = load_encryption(&config)?;
+            let record = DeviceRecord::for_keys(&key, &encryption, &name, record_time(&config))
+                .map_err(|e| e.to_string())?;
+            let fingerprint = Fingerprint::for_record(&record).map_err(|e| e.to_string())?;
             println!("device id  {}", key.device_id().display());
+            println!(
+                "fingerprint {} (for the name \"{}\")",
+                fingerprint.display(),
+                name
+            );
             println!("public key {}", hex(&key.pubkey()));
             println!("encryption {}", hex(&encryption.public()));
             println!("key epoch  {}", encryption.epoch());
@@ -376,6 +834,18 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             println!("ops          {:#04x}", grant.ops);
             println!("valid        {} .. {}", grant.issued_at, grant.expires_at);
             Ok(ExitCode::SUCCESS)
+        }
+        ["pair", "offer", rest @ ..] => {
+            let options = PairOptions::parse(rest)?;
+            pair_offer(&config, &options)
+        }
+        ["pair", "join", addr, rest @ ..] => {
+            let options = PairOptions::parse(rest)?;
+            let code = options
+                .code
+                .as_deref()
+                .ok_or("pair join needs --code <six words>")?;
+            pair_join(&config, addr, code, &options)
         }
         [cmd, ..] if *cmd == "help" || *cmd == "--help" || *cmd == "-h" => {
             println!("{}", usage());

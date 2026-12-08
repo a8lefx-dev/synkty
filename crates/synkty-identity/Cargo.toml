@@ -17,3 +17,8 @@ unicode-normalization.workspace = true
 rand.workspace = true
 zeroize.workspace = true
 chacha20poly1305.workspace = true
+spake2.workspace = true
+
+[dev-dependencies]
+# Already in the lock via ed25519-dalek; the wordlist test pins the published SHA-256.
+sha2 = "0.10"
