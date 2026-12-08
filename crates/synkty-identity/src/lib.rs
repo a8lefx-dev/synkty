@@ -18,6 +18,9 @@ pub mod clock;
 pub mod membership;
 pub mod path;
 pub mod revocation;
+pub mod role;
+
+pub use role::{permits, permits_wire, permits_with_grant, role_from_wire, role_to_wire, Op, Role};
 
 use std::marker::PhantomData;
 
