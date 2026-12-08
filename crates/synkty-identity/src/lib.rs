@@ -1053,6 +1053,17 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// A hex string back to bytes, for round-tripping a frozen vector through the decoder.
+    fn unhex(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii hex"), 16)
+                    .expect("two hex digits")
+            })
+            .collect()
+    }
+
     fn hex_bytes(s: &str) -> [u8; 32] {
         let mut out = [0u8; 32];
         for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
@@ -1542,6 +1553,64 @@ mod tests {
         );
     }
 
+    /// The spec and the code cannot drift apart: every frozen value appears in §1.9 verbatim, and
+    /// every class the exit criterion names has at least one row there.
+    ///
+    /// This is the test that makes 0.1.0-22 a claim rather than a list. Adding a ninth class and
+    /// forgetting the spec fails here; editing a §1.9 value without regenerating fails here too,
+    /// because the bytes are compared, not the prose around them.
+    #[test]
+    fn the_spec_carries_every_vector() {
+        let spec = include_str!("../../../docs/protocol.md");
+        let section = spec
+            .split("### 1.9 Test vectors")
+            .nth(1)
+            .and_then(|rest| rest.split("### 1.10").next())
+            .expect("§1.9 exists");
+
+        let rows: [(&str, &str); 14] = [
+            ("ids", VECTOR_ID),
+            ("ids", VECTOR_ID_PAYLOAD),
+            ("records", VECTOR_RECORD_ENVELOPE),
+            ("records", VECTOR_RECORD_SIGNATURE),
+            ("grants", VECTOR_GRANT_ENVELOPE),
+            ("membership", VECTOR_MEMBERSHIP_ENVELOPE),
+            ("revocations", VECTOR_REVOCATION_ENVELOPE),
+            ("revocations", VECTOR_REVOCATION_RECORD_ENVELOPE),
+            ("wrapping", VECTOR_WRAP_KEY),
+            ("wrapping", VECTOR_WRAP_NONCE),
+            ("wrapping", VECTOR_WRAP_AAD),
+            ("clocks", VECTOR_CLOCK),
+            ("paths", VECTOR_PATH_INPUT),
+            ("paths", VECTOR_PATH_ACCEPTED),
+        ];
+        for (class, value) in rows {
+            assert!(
+                section.contains(value),
+                "§1.9 has no {class} vector containing {value}"
+            );
+        }
+
+        let mut seen: Vec<&str> = rows.iter().map(|(class, _)| *class).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        let mut expected = vec![
+            "clocks",
+            "grants",
+            "ids",
+            "membership",
+            "paths",
+            "records",
+            "revocations",
+            "wrapping",
+        ];
+        expected.sort_unstable();
+        assert_eq!(
+            seen, expected,
+            "a class was added to or dropped from the vector table without being named here"
+        );
+    }
+
     #[test]
     fn frozen_vectors() {
         // The §1.9 vectors. If this test changes, an id or an encoding changed.
@@ -1589,6 +1658,77 @@ mod tests {
             hex(&signed_revoked.encode().unwrap()),
             VECTOR_REVOCATION_RECORD_ENVELOPE
         );
+
+        // 0.1.0-22: the classes that had no row. Each of these is a byte string another
+        // implementation must produce exactly, or the two cannot be compared at all.
+        assert_eq!(hex(key.device_id().payload()), VECTOR_ID_PAYLOAD);
+
+        let membership = membership::Membership::new(
+            [0x22u8; 16],
+            [0x11u8; 32],
+            role::ROLE_WRITER,
+            1,
+            key.pubkey(),
+            1_700_000_000,
+        )
+        .expect("membership");
+        let signed_membership = membership::SignedMembership::sign(&key, &membership).unwrap();
+        assert_eq!(
+            hex(&signed_membership.encode().unwrap()),
+            VECTOR_MEMBERSHIP_ENVELOPE
+        );
+        // The spec says the payload is 87 bytes for this vector and refuses to promise a number
+        // for any other; assert the arithmetic rather than a remembered constant.
+        assert_eq!(signed_membership.encode().unwrap().len(), 4 + 87 + 10 + 64);
+
+        let (wrap_key, wrap_nonce, wrap_aad) = wrapping::wrap_derivation(
+            &[0x66u8; 32],
+            &[0x77u8; 32],
+            &[0x22u8; 16],
+            &[0x11u8; 32],
+            1,
+        );
+        assert_eq!(hex(&wrap_key), VECTOR_WRAP_KEY);
+        assert_eq!(hex(&wrap_nonce), VECTOR_WRAP_NONCE);
+        assert_eq!(hex(&wrap_aad), VECTOR_WRAP_AAD);
+
+        let clock = clock::VectorClock::new(vec![
+            clock::ClockEntry {
+                dev: [0xaau8; 10],
+                epoch: 1,
+                seq: 0,
+            },
+            clock::ClockEntry {
+                dev: [0xbbu8; 10],
+                epoch: 2,
+                seq: 7,
+            },
+        ])
+        .expect("clock");
+        assert_eq!(hex(&clock.encode().unwrap()), VECTOR_CLOCK);
+        assert_eq!(
+            hex(&clock::VectorClock::decode(&unhex(VECTOR_CLOCK))
+                .expect("decodes")
+                .encode()
+                .unwrap()),
+            VECTOR_CLOCK
+        );
+
+        // Paths are not signed, so what a peer must reproduce is the bytes a path becomes.
+        assert_eq!(
+            hex("notes/Caf\u{65}\u{301}.md".as_bytes()),
+            VECTOR_PATH_INPUT
+        );
+        let accepted: String =
+            unicode_normalization::UnicodeNormalization::nfc("notes/Caf\u{65}\u{301}.md").collect();
+        assert_eq!(hex(accepted.as_bytes()), VECTOR_PATH_ACCEPTED);
+        assert_eq!(accepted, VECTOR_PATH_ACCEPTED_TEXT);
+        crate::path::validate(&accepted).expect("the composed form is canonical");
+        assert_eq!(
+            crate::path::validate("notes/Caf\u{65}\u{301}.md"),
+            Err(crate::path::PathError::NotNfc),
+            "the decomposed input is refused, not repaired"
+        );
     }
 
     // Filled by `PRINT_VECTORS=1 cargo test -- --nocapture print_vectors` once; then frozen.
@@ -1597,6 +1737,17 @@ mod tests {
     pub const VECTOR_GRANT_ENVELOPE: &str = "0102015e0c766563746f722d6167656e74111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222056e6f7465730580c49fd50c808aaad50c33333333333333333333333333333333c6aad90404078ddf3f5c50a8cd9fb9b1559e85a110ae57304bf314704f0ebf0d02518dbfd6b52a6d24d32dc7d2a72248d9e6f6f0985bb556f01c0164ac753ede182f48d7762b62e9d301";
     pub const VECTOR_REVOCATION_ENVELOPE: &str = "0103012201014444444444444444444444444444444444444444444444444444444444444444c6aad90404078ddf3f5cee4b885897ba6c2f500b237eac3635776a26fcfa5049940ae67dbd7cf284cf371029f71ac7861c7ce02c68577a762ca982435cb04cf5d705bd3b7b1a8581b30f";
     pub const VECTOR_REVOCATION_RECORD_ENVELOPE: &str = "0105012801014444444444444444444444444444444444444444444444444444444444444444c8c59fd50c01c6aad90404078ddf3f5c25bf597ed1cd8579665f575d329b7d9f42a015a50537c6a0b70a5948ae710f736a2738204d287b50f3808a9bb28d08761391ba3899e53b0b6d2cb4b689709302";
+    pub const VECTOR_RECORD_SIGNATURE: &str = "660fa08cc5860eb3558f78238afc110e36e16a8443361ccae11f9716921e01172a7da970beea0815dff82ab09ac82b12ae18d3eccd1deb94f48fb13d2f486305";
+    pub const VECTOR_ID_PAYLOAD: &str = "c6aad90404078ddf3f5c";
+    pub const VECTOR_MEMBERSHIP_ENVELOPE: &str = "0104015722222222222222222222222222222222111111111111111111111111111111111111111111111111111111111111111102013b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da2980c49fd50cc6aad90404078ddf3f5c131f2b01dd85e4b2413ddd9c750e053e1a60e9f74ff4eec64617e82943fe3169cb5a95e6d2c8c11660152fbc28f7a47fdb108d480562bb7b47292fa02634f104";
+    pub const VECTOR_WRAP_KEY: &str =
+        "f4bb3bcf205d469d562e92f3dcb6b473174ec023fdb2eb9b84eaa9fef69f69f8";
+    pub const VECTOR_WRAP_NONCE: &str = "91f8ed8643434564f1590613";
+    pub const VECTOR_WRAP_AAD: &str = "012222222222222222222222222222222211111111111111111111111111111111111111111111111111111111111111110100000000000000";
+    pub const VECTOR_CLOCK: &str = "02aaaaaaaaaaaaaaaaaaaa0100bbbbbbbbbbbbbbbbbbbb0207";
+    pub const VECTOR_PATH_INPUT: &str = "6e6f7465732f43616665cc812e6d64";
+    pub const VECTOR_PATH_ACCEPTED: &str = "6e6f7465732f436166c3a92e6d64";
+    pub const VECTOR_PATH_ACCEPTED_TEXT: &str = "notes/Café.md";
 
     #[test]
     fn print_vectors() {
@@ -1650,6 +1801,58 @@ mod tests {
             "VECTOR_REVOCATION_RECORD_ENVELOPE {}",
             hex(&signed_revoked.encode().unwrap())
         );
+
+        // 0.1.0-22: the four classes that had no row.
+        println!("VECTOR_ID_PAYLOAD {}", hex(key.device_id().payload()));
+
+        let membership = membership::Membership::new(
+            [0x22u8; 16],
+            [0x11u8; 32],
+            role::ROLE_WRITER,
+            1,
+            key.pubkey(),
+            1_700_000_000,
+        )
+        .expect("membership");
+        let signed_membership = membership::SignedMembership::sign(&key, &membership).unwrap();
+        println!(
+            "VECTOR_MEMBERSHIP_ENVELOPE {}",
+            hex(&signed_membership.encode().unwrap())
+        );
+
+        let (wrap_key, wrap_nonce, wrap_aad) = wrapping::wrap_derivation(
+            &[0x66u8; 32],
+            &[0x77u8; 32],
+            &[0x22u8; 16],
+            &[0x11u8; 32],
+            1,
+        );
+        println!("VECTOR_WRAP_KEY {}", hex(&wrap_key));
+        println!("VECTOR_WRAP_NONCE {}", hex(&wrap_nonce));
+        println!("VECTOR_WRAP_AAD {}", hex(&wrap_aad));
+
+        let clock = clock::VectorClock::new(vec![
+            clock::ClockEntry {
+                dev: [0xaau8; 10],
+                epoch: 1,
+                seq: 0,
+            },
+            clock::ClockEntry {
+                dev: [0xbbu8; 10],
+                epoch: 2,
+                seq: 7,
+            },
+        ])
+        .expect("clock");
+        println!("VECTOR_CLOCK {}", hex(&clock.encode().unwrap()));
+
+        // Paths are not signed; what a peer must reproduce is the exact bytes a path becomes.
+        let decomposed = "notes/Caf\u{65}\u{301}.md";
+        let composed: String =
+            unicode_normalization::UnicodeNormalization::nfc(decomposed).collect();
+        println!("VECTOR_PATH_INPUT {}", hex(decomposed.as_bytes()));
+        println!("VECTOR_PATH_ACCEPTED {}", hex(composed.as_bytes()));
+        println!("VECTOR_PATH_ACCEPTED_TEXT {composed}");
     }
 
     impl DeviceRecord {
