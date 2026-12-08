@@ -599,8 +599,14 @@ WrappedKey {
 
 **There is no envelope and no framing.** A wrap is not a `Signed<T>`: it carries no kind, no suite, no
 length prefix, and its signature would prove nothing a recipient needs (only the recipient can read
-it). The bytes are the seven fields above, in order; they are fixed width, so the layout is not
-ambiguous. Version leads, so a future layout can be refused rather than misread.
+it). The bytes are the seven fields above, in order, at fixed widths: 1 + 16 + 32 + 32 + 8 + 12 + 48 =
+**149 bytes, at every epoch**. Version leads, so a future layout can be refused rather than misread.
+
+**`wrap_epoch` is 8 bytes, little-endian** — in the wrap and in the AAD. §1.3 makes the fields of a
+*payload inside an envelope* postcard, and postcard writes a `u64` as a varint, so a wrap length that
+varied with the epoch would be the reading two sections apart. A wrap is not a payload: its widths are
+fixed here, and an implementation that varints this field produces 142 bytes at epoch 1 and cannot
+open a wrap the protocol defines.
 
 **Derivation**, with `‖` as concatenation of raw bytes and `shared = X25519(ephemeral_secret,
 recipient's x25519_pub)`:
@@ -619,12 +625,16 @@ message — the vault key is the message.
 **Refusals, in this order**, because the AEAD would refuse a wrong epoch, vault or recipient anyway and
 report "wrong key", which is the wrong diagnosis for access that was merely re-granted:
 
-1. unknown `version`;
-2. `wrap_epoch` differing from the membership record's `epoch` — a re-grant re-wraps;
-3. `vault_id` not this vault;
-4. `recipient` not this member;
-5. an all-zero shared secret (`WeakPeerKey`) — X25519 cannot report a low-order peer key itself;
-6. the AEAD refusing the sealed body.
+1. unknown `version` — `Version`;
+2. `wrap_epoch` differing from the membership record's `epoch` — `EpochMismatch`, and a re-grant re-wraps;
+3. `vault_id` not this vault — `VaultMismatch`;
+4. `recipient` not this member — `NotTheRecipient`;
+5. an all-zero shared secret — `WeakPeerKey`, since X25519 cannot report a low-order peer key itself;
+6. the AEAD refusing the sealed body — `Open`.
+
+The names are the ones the refusal surfaces as; two implementations that refuse correctly and call it
+different things cannot compare logs, and an epoch mismatch read as "wrong key" sends someone to the
+wrong repair.
 
 **One wrap per member per epoch**, and an old wrap is useless rather than stale: a device that rotates
 its X25519 key cannot open wraps addressed to the old one, and the epoch is the moment to re-wrap. A
