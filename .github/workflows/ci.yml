@@ -34,10 +34,12 @@ jobs:
       - run: python3 .github/scripts/check-doc-links.py
       - run: cargo test --workspace
 
-  conformance:
+ conformance:
     name: conformance
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: install the decoder's one dependency
+        run: python3 -m pip install --quiet --break-system-packages pynacl
       - name: run the independent decoder
         run: cd conformance && python3 run_corpus.py && python3 vectors.py
