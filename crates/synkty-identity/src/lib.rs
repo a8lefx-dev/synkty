@@ -17,9 +17,11 @@
 pub mod clock;
 pub mod fingerprint;
 pub mod membership;
+pub mod pairing;
 pub mod path;
 pub mod revocation;
 pub mod role;
+pub mod wordlist;
 pub mod wrapping;
 
 pub use fingerprint::{confirm_fingerprint, Fingerprint, PairError, ParseFingerprintError};
