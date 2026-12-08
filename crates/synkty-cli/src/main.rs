@@ -375,6 +375,32 @@ fn confirm_peer(
 
 /// Add a peer's record to the trust file, replacing any earlier record from the same signer so the
 /// file holds one record per device.
+/// The record a peer sent, checked before anything is written: the envelope's signature must verify
+/// against the key inside it, and that key must hash to the envelope's own signer id. `decode` checks
+/// shape, not the signature, so this is the step that makes `record_verified=true` a measurement.
+fn verified_record(record: &SignedRecord) -> Result<DeviceRecord, String> {
+    let payload = record.payload().map_err(|e| e.to_string())?;
+    if !record.verify(&payload.pubkey) {
+        return Err(format!(
+            "the record's signature does not verify against its own key ({}); nothing was written",
+            record.signer().display()
+        ));
+    }
+    Ok(payload)
+}
+
+/// The demo's last line, in the shape `docs/plan.md` asks for. `vault_member` is measured from what
+/// pairing actually writes, and pairing writes a device record and nothing else — no membership
+/// record exists for it to grant, which is the first half of 0.1.0-17.
+fn report_pairing(peer: &DeviceRecord, verified: bool, vault_member: bool) {
+    println!(
+        "PAIR ok peer={} record_verified={} vault_member={}",
+        peer.id().display(),
+        verified,
+        vault_member
+    );
+}
+
 fn trust_add(config: &Config, record: &SignedRecord) -> Result<(), String> {
     let mut trust = load_trust(config);
     trust.retain(|entry| entry.signer() != record.signer());
@@ -467,7 +493,14 @@ fn pair_offer(config: &Config, options: &PairOptions) -> Result<ExitCode, String
                 continue;
             }
         };
-        let their_record = theirs.payload().map_err(|e| e.to_string())?;
+        let their_record = match verified_record(&theirs) {
+            Ok(record) => record,
+            Err(err) => {
+                println!("  {err}");
+                println!("  nothing was written");
+                return Ok(ExitCode::FAILURE);
+            }
+        };
         let their_fingerprint =
             Fingerprint::for_record(&their_record).map_err(|e| e.to_string())?;
         println!(
@@ -503,6 +536,7 @@ fn pair_offer(config: &Config, options: &PairOptions) -> Result<ExitCode, String
                     their_record.id().display(),
                     config.trust_path().display()
                 );
+                report_pairing(&their_record, theirs.verify(&their_record.pubkey), false);
                 return Ok(ExitCode::SUCCESS);
             }
             (Ok(_), false) => {
@@ -587,7 +621,14 @@ fn pair_join(
             return Ok(ExitCode::FAILURE);
         }
     };
-    let their_record = theirs.payload().map_err(|e| e.to_string())?;
+    let their_record = match verified_record(&theirs) {
+        Ok(record) => record,
+        Err(err) => {
+            println!("  {err}");
+            println!("  nothing was written");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
     let their_fingerprint = Fingerprint::for_record(&their_record).map_err(|e| e.to_string())?;
     println!(
         "paired with  {}  {}",
@@ -625,6 +666,7 @@ fn pair_join(
                 their_record.id().display(),
                 config.trust_path().display()
             );
+            report_pairing(&their_record, theirs.verify(&their_record.pubkey), false);
             Ok(ExitCode::SUCCESS)
         }
         (Ok(_), false) => {
