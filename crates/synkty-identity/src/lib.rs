@@ -19,6 +19,7 @@ pub mod membership;
 pub mod path;
 pub mod revocation;
 pub mod role;
+pub mod wrapping;
 
 pub use role::{permits, permits_wire, permits_with_grant, role_from_wire, role_to_wire, Op, Role};
 
@@ -397,6 +398,22 @@ impl EncryptionKey {
     /// that, in constant time.
     pub fn public(&self) -> [u8; 32] {
         MontgomeryPoint::mul_base_clamped(self.secret).to_bytes()
+    }
+
+    /// X25519 with a peer's public half: the shared secret a vault key is wrapped under.
+    ///
+    /// `None` for a peer key whose product is the all-zero point — a low-order key that would
+    /// otherwise yield a shared secret an attacker knows. X25519 itself cannot signal this
+    /// (RFC 7748 §6.1), so the check lives here rather than at every call site.
+    pub fn diffie_hellman(&self, peer_public: &[u8; 32]) -> Option<[u8; 32]> {
+        let shared = MontgomeryPoint(*peer_public)
+            .mul_clamped(self.secret)
+            .to_bytes();
+        if shared == [0u8; 32] {
+            None
+        } else {
+            Some(shared)
+        }
     }
 
     /// The file layout, verbatim: 36 bytes, no framing, no padding.

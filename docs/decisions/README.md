@@ -55,3 +55,4 @@ Each with the reason it lost. This is the part that stops the same debate from r
 | [0007](0007-revocation-records.md) | A revocation is a signed record per target, beside the snapshot | accepted | 2026-12-05 |
 | [0009](0009-device-id-check-bits.md) | The device-id check group is the low 20 bits | proposed | 2026-12-07 |
 | [0010](0010-membership-epoch.md) | Membership is per (vault, device) at an epoch; a same-epoch fork is refused | proposed | 2026-12-07 |
+| [0011](0011-vault-key-wrapping.md) | The vault key is wrapped per member, at the membership epoch, under an ephemeral X25519 secret | proposed | 2026-12-08 |
