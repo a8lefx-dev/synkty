@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use synkty_identity::access::{authorise, AccessError, AccessRequest};
+use synkty_identity::corpus::Corpus;
 use synkty_identity::fingerprint::Fingerprint;
 use synkty_identity::membership::{MembershipSet, SignedMembership};
 use synkty_identity::pairing::{JoinerHandshake, Offer, OffererHandshake, PairCode, PairSession};
@@ -19,7 +20,7 @@ use synkty_identity::recovery::{
 use synkty_identity::role::Op;
 use synkty_identity::{
     revocation, DeviceId, DeviceKey, DeviceRecord, EncryptionKey, RevocationList, SignedGrant,
-    SignedRecord, SignedRevocations,
+    SignedRecord, SignedRevocations, DEVICE_ID_PAYLOAD_BYTES,
 };
 
 /// Where this run keeps its files.
@@ -1133,6 +1134,197 @@ fn recovery_reason(err: &RecoveryError) -> &'static str {
     }
 }
 
+/// `identity vectors --check` — the frozen corpus, then the independent decoder when this tree has
+/// one. One line, so §0.1.0's demo is a thing you can run rather than a thing someone remembers
+/// printing.
+///
+/// Two halves, and the difference matters. The corpus is this build's own decoders against bytes a
+/// careless or hostile peer could send; the verifier is the separately written decoder in
+/// `conformance/`, which imports nothing from these crates. A green corpus with an absent verifier is
+/// a smaller claim than a green corpus with a passing one, so the line says which it is.
+fn identity_vectors(args: &[&str]) -> Result<ExitCode, String> {
+    match args {
+        ["--check"] => {}
+        [] => return Err("identity vectors needs --check".to_string()),
+        other => {
+            return Err(format!(
+                "identity vectors takes only --check, got `{}`",
+                other.join(" ")
+            ))
+        }
+    }
+
+    let dir = vectors_dir()?;
+    let corpus = Corpus::load(&dir)?;
+    let report = corpus.run();
+
+    if !report.failures.is_empty() {
+        println!(
+            "VECTORS fail {} of {} cases",
+            report.failures.len(),
+            corpus.rows().len()
+        );
+        for failure in &report.failures {
+            eprintln!("  {failure}");
+        }
+        return Ok(ExitCode::FAILURE);
+    }
+    // A corpus that lost its whole accepted half, or its whole refused half, would agree with itself
+    // about nothing. That is a shrink to catch here, not a green line to print.
+    if report.valid == 0 || report.malformed == 0 {
+        println!(
+            "VECTORS fail the corpus has {} accepted and {} refused cases",
+            report.valid, report.malformed
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+
+    let verifier = independent_verifier();
+    if let Verifier::Fail(why) = &verifier {
+        println!("VECTORS fail independent_verifier=fail");
+        eprintln!("  {why}");
+        return Ok(ExitCode::FAILURE);
+    }
+    if let Verifier::Absent(why) = &verifier {
+        eprintln!("note: independent verifier not run — {why}");
+    }
+
+    println!(
+        "VECTORS ok device_id_bytes={} valid={} malformed={} independent_verifier={}",
+        DEVICE_ID_PAYLOAD_BYTES,
+        report.valid,
+        report.malformed,
+        verifier.label()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What running `conformance/` produced, if it ran.
+enum Verifier {
+    Pass,
+    Absent(String),
+    Fail(String),
+}
+
+impl Verifier {
+    fn label(&self) -> &'static str {
+        match self {
+            Verifier::Pass => "pass",
+            Verifier::Absent(_) => "absent",
+            Verifier::Fail(_) => "fail",
+        }
+    }
+}
+
+/// The independent decoder is a repository artifact, not a runtime capability: it runs when the
+/// tree (or the tarball, which ships it alongside) has one, and is reported absent otherwise rather
+/// than pretending to have checked. `SYNKTY_CONFORMANCE_DIR` points at it explicitly.
+fn independent_verifier() -> Verifier {
+    let dir = match std::env::var_os("SYNKTY_CONFORMANCE_DIR") {
+        Some(value) => {
+            let given = PathBuf::from(value);
+            let dir = if given.is_file() {
+                given.parent().map(PathBuf::from).unwrap_or(given)
+            } else {
+                given
+            };
+            // Pointed at explicitly but empty is a typo, not a tree without a verifier: say so rather
+            // than reporting `absent` for a path someone named on purpose.
+            if !dir.join("vectors.py").is_file() {
+                return Verifier::Absent(format!(
+                    "SYNKTY_CONFORMANCE_DIR={} has no vectors.py",
+                    dir.display()
+                ));
+            }
+            dir
+        }
+        None => match find_above("conformance/vectors.py") {
+            Some(found) => match found.parent() {
+                Some(parent) => parent.to_path_buf(),
+                None => {
+                    return Verifier::Absent("the conformance path has no directory".to_string())
+                }
+            },
+            None => return Verifier::Absent("no conformance/ directory in this tree".to_string()),
+        },
+    };
+    // The corpus first: it is the wider of the two, and a signature failure reads better with the
+    // row names still on screen above it.
+    for script in ["run_corpus.py", "vectors.py"] {
+        let run = std::process::Command::new("python3")
+            .arg(script)
+            .current_dir(&dir)
+            .output();
+        match run {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let last = String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .last()
+                    .unwrap_or("")
+                    .to_string();
+                let code = out
+                    .status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string());
+                return Verifier::Fail(format!(
+                    "conformance/{script} exited {code}{}{last}",
+                    if last.is_empty() { "" } else { ": " }
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Verifier::Absent("python3 is not on PATH".to_string())
+            }
+            Err(e) => return Verifier::Fail(format!("conformance/{script}: {e}")),
+        }
+    }
+    Verifier::Pass
+}
+
+/// Where the frozen corpus lives: `--config` does not apply (this reads fixtures, it does not touch
+/// keys), so the search is the working directory's ancestors, then the path this binary was built in.
+fn vectors_dir() -> Result<PathBuf, String> {
+    if let Some(value) = std::env::var_os("SYNKTY_VECTORS_DIR") {
+        let dir = PathBuf::from(value);
+        if !dir.join("MANIFEST.tsv").is_file() {
+            return Err(format!(
+                "SYNKTY_VECTORS_DIR={} has no MANIFEST.tsv",
+                dir.display()
+            ));
+        }
+        return Ok(dir);
+    }
+    match find_above("crates/synkty-identity/tests/vectors/malformed/MANIFEST.tsv") {
+        Some(manifest) => Ok(manifest.parent().map(PathBuf::from).unwrap_or(manifest)),
+        None => Err(
+            "cannot find the frozen vectors: run this in the source tree, or set SYNKTY_VECTORS_DIR"
+                .to_string(),
+        ),
+    }
+}
+
+/// Walk up from the working directory looking for a relative path; fall back to the build tree so a
+/// developer binary run from /tmp still finds its fixtures. A shipped binary has neither, which is
+/// why the caller decides what to print rather than treating a miss as a failure.
+fn find_above(relative: &str) -> Option<PathBuf> {
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            let candidate = ancestor.join(relative);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    let compiled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative);
+    if compiled.exists() {
+        return Some(compiled);
+    }
+    None
+}
+
 fn usage() -> String {
     [
         "synkty — local-first notes and file sync",
@@ -1144,6 +1336,8 @@ fn usage() -> String {
         "Commands:",
         "  synkty identity init          create this device's key (refuses to overwrite)",
         "  synkty identity show          print the device id and public key",
+        "  synkty identity vectors --check  run the frozen corpus here and, when the tree has it,",
+        "                                the independent decoder; one line, exit 1 on any disagreement",
         "  synkty devices                list devices trusted by this one",
         "  synkty devices add <id> <name>  trust a device after comparing fingerprints",
         "  synkty devices revoke <id>    stop trusting a device, and write the signed record",
@@ -1220,6 +1414,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             println!("enc file   {}", config.encryption_path().display());
             Ok(ExitCode::SUCCESS)
         }
+        ["identity", "vectors", rest @ ..] => identity_vectors(rest),
         ["devices"] => {
             let trust = load_trust(&config);
             let key = load_key(&config).ok();

@@ -21,24 +21,10 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use synkty_identity::clock::VectorClock;
-use synkty_identity::revocation::SignedRevocationRecord;
-use synkty_identity::{DeviceId, EncryptionKey, SignedGrant, SignedRecord, SignedRevocations};
-
-/// 47 cases that must be refused, and 7 that must be accepted. The manifest is the record; this
-/// constant keeps a silent shrink visible.
-const CORPUS_SIZE: usize = 54;
+use synkty_identity::corpus::{decode, Corpus, Verdict, CORPUS_SIZE, TARGETS};
 
 fn corpus_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/malformed")
-}
-
-struct Row {
-    id: String,
-    target: String,
-    expected: String,
-    class: String,
-    file: String,
 }
 
 /// The variant name at the head of a `Debug` rendering: `NameLength(0)` -> `NameLength`,
@@ -99,78 +85,14 @@ fn class_accepts(class: &str, debug: &str) -> bool {
     }
 }
 
-fn manifest() -> Vec<Row> {
-    let text = std::fs::read_to_string(corpus_dir().join("MANIFEST.tsv"))
-        .expect("MANIFEST.tsv is present");
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        assert_eq!(
-            fields.len(),
-            5,
-            "manifest row needs 5 tab-separated fields (id, target, expected, class, file), got {}: {line}",
-            fields.len()
-        );
-        rows.push(Row {
-            id: fields[0].to_string(),
-            target: fields[1].to_string(),
-            expected: fields[2].to_string(),
-            class: fields[3].to_string(),
-            file: fields[4].to_string(),
-        });
-    }
-    rows
-}
-
-/// Decode with the decoder the row names, and render whatever it refused with.
-fn decode(target: &str, bytes: &[u8]) -> Result<String, String> {
-    // Every arm returns Err's Debug rendering; an Ok here is the failure the test is looking for,
-    // so it is reported as a distinct string rather than panicking inside the match.
-    match target {
-        "device-record" => match SignedRecord::decode(bytes) {
-            Ok(_) => Err("ACCEPTED".to_string()),
-            Err(e) => Ok(format!("{e:?}")),
-        },
-        "grant" => match SignedGrant::decode(bytes) {
-            Ok(_) => Err("ACCEPTED".to_string()),
-            Err(e) => Ok(format!("{e:?}")),
-        },
-        "revocation-list" => match SignedRevocations::decode(bytes) {
-            Ok(_) => Err("ACCEPTED".to_string()),
-            Err(e) => Ok(format!("{e:?}")),
-        },
-        "revocation-record" => match SignedRevocationRecord::decode(bytes) {
-            Ok(_) => Err("ACCEPTED".to_string()),
-            Err(e) => Ok(format!("{e:?}")),
-        },
-        "clock" => match VectorClock::decode(bytes) {
-            Ok(_) => Err("ACCEPTED".to_string()),
-            Err(e) => Ok(format!("{e:?}")),
-        },
-        "encryption-key" => match EncryptionKey::decode(bytes) {
-            Ok(_) => Err("ACCEPTED".to_string()),
-            Err(e) => Ok(format!("{e:?}")),
-        },
-        "device-id" => {
-            let text = match std::str::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(_) => return Ok("not utf-8".to_string()),
-            };
-            match DeviceId::parse(text) {
-                Ok(_) => Err("ACCEPTED".to_string()),
-                Err(e) => Ok(format!("{e:?}")),
-            }
-        }
-        other => panic!("manifest names an unknown decoder: {other}"),
-    }
+fn load() -> Corpus {
+    Corpus::load(corpus_dir()).expect("the corpus loads")
 }
 
 #[test]
 fn every_malformed_case_is_refused_by_name() {
-    let rows = manifest();
+    let corpus = load();
+    let rows = corpus.rows();
     assert_eq!(
         rows.len(),
         CORPUS_SIZE,
@@ -182,7 +104,7 @@ fn every_malformed_case_is_refused_by_name() {
     let mut seen_files = BTreeSet::new();
     let mut failures = Vec::new();
 
-    for row in &rows {
+    for row in rows {
         assert!(
             !row.expected.is_empty(),
             "{} names no expected error",
@@ -200,23 +122,24 @@ fn every_malformed_case_is_refused_by_name() {
         let bytes = std::fs::read(&path)
             .unwrap_or_else(|e| panic!("{}: cannot read {}: {e}", row.id, path.display()));
 
-        match decode(&row.target, &bytes) {
+        match (decode(&row.target, &bytes), row.is_accepted()) {
             // A valid row that refused: over-rejection, which no refusal-only corpus can see.
-            Ok(debug) if row.class == "ACCEPTED" => failures.push(format!(
+            (Verdict::Refused(debug), true) => failures.push(format!(
                 "{} ({}, {} bytes): valid bytes refused with `{debug}`",
                 row.id,
                 row.target,
                 bytes.len()
             )),
             // A malformed row that decoded: a hole in the decoder.
-            Err(accepted) if row.class != "ACCEPTED" => failures.push(format!(
-                "{} ({}, {} bytes): {accepted} — the corpus case decoded successfully",
+            (Verdict::Accepted, false) => failures.push(format!(
+                "{} ({}, {} bytes): the corpus case decoded successfully",
                 row.id,
                 row.target,
                 bytes.len()
             )),
-            Err(_) => {}
-            Ok(debug) => {
+            (Verdict::Accepted, true) => {}
+            // A malformed row that refused for the wrong reason is not a pass: the class is the rule.
+            (Verdict::Refused(debug), false) => {
                 if !class_accepts(&row.class, &debug) {
                     failures.push(format!(
                         "{} ({}): expected the rule `{}`, got `{debug}`",
@@ -224,6 +147,10 @@ fn every_malformed_case_is_refused_by_name() {
                     ));
                 }
             }
+            (Verdict::UnknownDecoder(target), _) => failures.push(format!(
+                "{}: the manifest names decoder `{target}`, which this crate does not have",
+                row.id
+            )),
         }
     }
 
@@ -238,7 +165,8 @@ fn every_malformed_case_is_refused_by_name() {
 fn the_manifest_and_the_bytes_agree_on_what_exists() {
     // A fixture with no row is dead weight a later reader cannot understand; a row with no fixture
     // is a claim about a test that does not run. Both are caught here rather than by eye.
-    let rows = manifest();
+    let corpus = load();
+    let rows = corpus.rows();
     let listed: BTreeSet<String> = rows.iter().map(|r| r.file.clone()).collect();
 
     let mut on_disk = BTreeSet::new();
@@ -263,25 +191,19 @@ fn the_manifest_and_the_bytes_agree_on_what_exists() {
 }
 
 #[test]
-fn every_decoder_the_manifest_names_is_a_decoder_this_test_has() {
-    // `decode` panics on an unknown target, which tells you nothing until that row runs. Enumerate
-    // the targets up front so a typo fails here, with the whole list in the message.
-    let mut targets: Vec<String> = manifest().into_iter().map(|r| r.target).collect();
-    targets.sort();
+fn every_decoder_the_manifest_names_is_a_decoder_this_crate_has() {
+    // An unknown target is reported per row by `Corpus::run`, but that tells you nothing until that
+    // row runs. Enumerate the targets up front so a typo fails here, with the whole list in the
+    // message.
+    let corpus = load();
+    let mut targets: Vec<&str> = corpus.rows().iter().map(|r| r.target.as_str()).collect();
+    targets.sort_unstable();
     targets.dedup();
     for target in &targets {
         assert!(
-            [
-                "device-record",
-                "grant",
-                "revocation-list",
-                "revocation-record",
-                "clock",
-                "encryption-key",
-                "device-id",
-            ]
-            .contains(&target.as_str()),
-            "manifest uses decoder `{target}`, which this test does not implement"
+            TARGETS.contains(target),
+            "manifest uses decoder `{target}`, which this crate does not have (known: {})",
+            TARGETS.join(", ")
         );
     }
 }
