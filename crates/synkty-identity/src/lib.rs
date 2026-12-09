@@ -16,6 +16,7 @@
 
 pub mod access;
 pub mod clock;
+pub mod corpus;
 pub mod fingerprint;
 pub mod membership;
 pub mod pairing;
@@ -40,6 +41,10 @@ use zeroize::Zeroize;
 
 /// Human-readable length of a device id including its check group: `7F3K-2QX9-M4TB-8ZRD-1Y6C`.
 pub const DEVICE_ID_DISPLAY_LEN: usize = 24;
+
+/// The transmitted payload of a device id: 80 bits. Named so `identity vectors --check` prints the
+/// number the bytes actually are rather than a literal repeated in a second place.
+pub const DEVICE_ID_PAYLOAD_BYTES: usize = 10;
 
 /// Crockford base32, chosen because it has no `I`, `L`, `O` or `U`: nothing to confuse
 /// with `1`, `0`, or a rude word, and it round-trips from lowercase.
