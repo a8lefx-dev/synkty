@@ -48,7 +48,7 @@ A: synkty --config /tmp/a pair offer --listen 127.0.0.1:4700
 B: synkty --config /tmp/b pair join 127.0.0.1:4700 --code '<six words>'
 B: PAIR ok peer=7F3K-2QX9-M4TB-8ZRD-1Y6C record_verified=true vault_member=false
 $ synkty identity vectors --check
-VECTORS ok device_id_bytes=10 valid=3 malformed=47 independent_verifier=pass
+VECTORS ok device_id_bytes=10 valid=7 malformed=47 independent_verifier=pass
 ```
 
 Exit criteria:
@@ -302,7 +302,7 @@ General rule: an agent may implement only against a merged specification with ac
 
 ### 0.1 Welcoming
 
-- Agent tasks without further founder input: rename crates/config commands; pin CI; write postcard schemas from adopted decisions; implement pairing and storage; generate valid/invalid vectors; independently implement a decoder in a separate crate; fuzz length, UTF-8, NFC, path and clock decoding; prepare DCO/license/NOTICE/CONTRIBUTING and test-matrix automation. The independent decoder, fuzz harness, documentation, and CI stream are parallel.
+- Agent tasks without further founder input: rename crates/config commands; pin CI; write postcard schemas from adopted decisions; implement pairing and storage; generate valid/invalid vectors; independently implement a decoder that imports no production code — a separate crate, or a separate language where that is the stronger test; fuzz length, UTF-8, NFC, path and clock decoding; prepare DCO/license/NOTICE/CONTRIBUTING and test-matrix automation. The independent decoder, fuzz harness, documentation, and CI stream are parallel.
 - Founder decisions required first: final envelope field order and limits; owner/genesis record shape; recovery-kit encoding and storage ceremony; key-wrap transcript and epochs; revocation cutoff semantics; exact domain literals. These are critical-path and cannot be delegated.
 - Human-only work: generate and physically secure recovery and release test keys; verify fingerprint comparison on two terminals; inspect restored owner authority using only the offline kit; review all cryptography and membership code. No hardware security or audited-crypto claim is accepted from agent output.
 
