@@ -1,6 +1,6 @@
 # 0013 — Releases are attested with build provenance, not signed with an offline key
 
-- **Status:** proposed
+- **Status:** accepted
 - **Date:** 2026-12-10
 - **Supersedes:** none
 - **Touches:** `docs/v1-contract.md` (the release-mechanics clause), `docs/releasing.md`,
