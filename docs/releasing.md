@@ -73,6 +73,17 @@ Prove it rather than trust it: run the script twice into two directories and com
 every file. Identical bytes is the claim; a differing binary means a path or a timestamp is still
 leaking into the artifact.
 
+## Who can create a release tag
+
+Tags matching `v*` are restricted by the repository's **`release tags`** ruleset (target `tag`,
+enforcement `active`, `refs/tags/v*`): creation, update, deletion and non-fast-forward are all
+restricted, so only the repository administrator can make or move one. Verified by probe on
+Thu 2026-12-10: as `odin-synkty[bot]`, pushing `v0.0.0-probe` at the tip of `main` was refused —
+`GH013 … Cannot create ref due to creations being restricted` — while the control tag
+`probe-ok-20261210` was accepted in the same second and then deleted. An agent can therefore push
+tags in general and cannot push a release tag in particular, which is the distinction the rule is
+for.
+
 ## Signing keys, present and future
 
 There is no minisign key and no long-lived signing credential anywhere in the release path. If a
