@@ -7,7 +7,7 @@ This is the map for M5 onward, with the constraints that actually decide the des
 
 | platform | build on | artifact | signing | distribution | the catch |
 |---|---|---|---|---|---|
-| Linux | this box (native) or ubuntu runner | `.AppImage`, `.deb`, tarball | optional (minisign) | direct download, later Flathub | none serious; AppImage needs FUSE or `--appimage-extract` |
+| Linux | this box (native) or ubuntu runner | `.AppImage`, `.deb`, tarball | keyless attestation (build provenance) | direct download, later Flathub | none serious; AppImage needs FUSE or `--appimage-extract` |
 | Windows | **windows-latest runner** (native) | `.msi` (WiX) or NSIS `.exe` | Authenticode OV/EV cert | direct download, later winget | cross-compiling MSVC from Linux is a trap; unsigned installers hit SmartScreen until reputation accrues |
 | macOS | **macos-latest runner** (no local Mac needed) | `.dmg` / `.app` | Developer ID + **notarization** | direct download, later Homebrew cask | Gatekeeper blocks anything unsigned; notarization needs the $99 Apple account |
 | Android | ubuntu runner + NDK | `.apk` + `.aab` | self-signed keystore (free) | direct APK, Google Play, possibly F-Droid | needs a **foreground service** (persistent notification) and SAF folder access; raw filesystem access is restricted |
@@ -44,7 +44,9 @@ ios       [macos-latest]   -> xcodebuild -> altool / notarytool -> TestFlight
   keep iOS builds short and cache aggressively.
 - Signing material lives in repo secrets only: Apple API key (`.p8`) + team id, Android
   keystore (base64) + two passwords, Windows cert + password. Never in the repo, never in a
-  chat message, never in an agent's context.
+  chat message, never an agent's context. The Linux artifacts need none of it: build provenance is
+  attested with the workflow's short-lived OIDC identity, so there is no release key to store,
+  rotate or lose. See [`releasing.md`](releasing.md).
 
 ## Tools that already solve the boring parts
 
