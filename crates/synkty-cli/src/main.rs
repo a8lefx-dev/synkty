@@ -1283,7 +1283,7 @@ fn independent_verifier() -> Verifier {
 }
 
 /// Where the frozen corpus lives: `--config` does not apply (this reads fixtures, it does not touch
-/// keys), so the search is the working directory's ancestors, then the path this binary was built in.
+/// keys), so the search is the working directory's ancestors, then the directory this binary sits in.
 fn vectors_dir() -> Result<PathBuf, String> {
     if let Some(value) = std::env::var_os("SYNKTY_VECTORS_DIR") {
         let dir = PathBuf::from(value);
@@ -1304,23 +1304,21 @@ fn vectors_dir() -> Result<PathBuf, String> {
     }
 }
 
-/// Walk up from the working directory looking for a relative path; fall back to the build tree so a
-/// developer binary run from /tmp still finds its fixtures. A shipped binary has neither, which is
-/// why the caller decides what to print rather than treating a miss as a failure.
+/// Walk up from the working directory, then from the binary's own directory, looking for a
+/// relative path. A developer binary run from elsewhere still finds its fixtures this way, and no
+/// build-time path is embedded: an absolute path in the artifact leaks the builder's directory and
+/// makes two builds of one commit differ byte for byte.
 fn find_above(relative: &str) -> Option<PathBuf> {
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors() {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+    for start in std::env::current_dir().ok().into_iter().chain(exe_dir) {
+        for ancestor in start.ancestors() {
             let candidate = ancestor.join(relative);
             if candidate.exists() {
                 return Some(candidate);
             }
         }
-    }
-    let compiled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(relative);
-    if compiled.exists() {
-        return Some(compiled);
     }
     None
 }
