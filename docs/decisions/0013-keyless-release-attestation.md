@@ -75,6 +75,21 @@ rule and the owner's review, and this ADR does not move it.
 
 - The workflow's `permissions:` block is the ceiling: read the repository, mint an identity, write
   attestations. A future edit that adds `contents: write` there is the change to notice.
+- **Every action the release job runs is pinned to a full 40-character commit**, with the release it
+  came from in a trailing comment: `actions/checkout` → `11d5960a…` (v4.4.0),
+  `dtolnay/rust-toolchain` → `e3de266d…` (the `stable` branch, which has no semver ref),
+  `actions/attest-build-provenance` → `e8998f94…` (v2.4.0), `actions/upload-artifact` → `ea165f8d…`
+  (v4.6.2). A moved tag, or a rewritten release in an action's own repository, therefore cannot change
+  what runs on this project's tag. Updating a pin is a visible diff in this repository.
+- **The release job refuses to build unless the tagged commit is an ancestor of `origin/main`.** It
+  checks out with `fetch-depth: 0`, peels the tag to its commit (`git rev-parse "${GITHUB_REF}^{commit}"`,
+  because `GITHUB_SHA` is the tag object for an annotated tag), and then runs
+  `git merge-base --is-ancestor "$commit" origin/main`. A tag pushed to a side branch cannot carry the
+  same provenance claim as a release cut from main.
+- The toolchain action is pinned, but it installs the `stable` channel, which moves with upstream. Two
+  machines therefore agree on the *build script* before they agree on the compiler; byte-identical
+  artifacts across machines also need a dated channel (`toolchain: <version>`), and choosing one is a
+  decision rather than an oversight.
 - The `release tags` ruleset is what makes the attestation mean "a release": if agent identities can
   create `v*` tags, provenance will happily attest a commit nobody approved.
 - The reproducibility gate fails the run when two builds in it differ by one byte, which is what keeps
