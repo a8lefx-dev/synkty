@@ -1330,6 +1330,7 @@ fn usage() -> String {
         "Global:",
         "  --config <dir>                keep keys and trust files here instead of the default",
         "                                (also --config=<dir>; works before or after the command)",
+        "  --version, -V                 print the version of this binary",
         "",
         "Commands:",
         "  synkty identity init          create this device's key (refuses to overwrite)",
@@ -1550,6 +1551,13 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 .as_deref()
                 .ok_or("pair join needs --code <six words>")?;
             pair_join(&config, addr, code, &options)
+        }
+        [cmd, ..] if *cmd == "version" || *cmd == "--version" || *cmd == "-V" => {
+            // The released artifacts are named by version and the install drill reinstalls one,
+            // so the binary has to be able to say which release it is. Read from the manifest at
+            // compile time: a literal here would drift the first time the version moves.
+            println!("synkty {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
         }
         [cmd, ..] if *cmd == "help" || *cmd == "--help" || *cmd == "-h" => {
             println!("{}", usage());
