@@ -1,0 +1,107 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+# Nothing here can modify the repository: read the tree, mint an OIDC identity for the
+# attestation, write attestations. No contents: write, no secrets, no signing key.
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    name: build, prove reproducibility, attest
+    runs-on: ubuntu-latest
+    steps:
+      # fetch-depth 0: the whole history is needed both for the ancestry gate below and for
+      # release-build.sh, which makes a worktree at the tagged commit.
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      # A release is cut from main or it is not a release. Without this, a tag on any branch
+      # could carry the same provenance claim as one on main.
+      - name: The tagged commit must be on main
+        run: |
+          set -euo pipefail
+          git rev-parse --verify --quiet origin/main >/dev/null || {
+            echo "::error::origin/main is not available; fetch-depth: 0 is required"; exit 1; }
+          # ${GITHUB_REF}^{commit} peels an annotated tag to its commit; GITHUB_SHA alone is the
+          # tag object when the tag is annotated.
+          commit=$(git rev-parse "${GITHUB_REF}^{commit}")
+          echo "tag ${GITHUB_REF_NAME} -> commit $commit"
+          echo "main is $(git rev-parse origin/main)"
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::$commit is not an ancestor of origin/main; releases are cut from main only"
+            exit 1
+          fi
+          echo "ancestry: $commit is on origin/main"
+
+      # The artifact name states the version, so the tag and the manifest must agree.
+      - name: Tag and manifest version must agree
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          ver=$(python3 -c "import tomllib;print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
+          echo "tag=$tag workspace version=$ver"
+          [ "$tag" = "$ver" ] || { echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $ver"; exit 1; }
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch; no semver ref exists
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build (first)
+        run: scripts/release-build.sh "$GITHUB_SHA" --out dist-a
+
+      - name: Build (second, clean worktree)
+        run: scripts/release-build.sh "$GITHUB_SHA" --out dist-b
+
+      - name: Fail if the two builds differ by one byte
+        run: |
+          set -euo pipefail
+          cd dist-a && sha256sum synkty-* > ../sums-a
+          cd ../dist-b && sha256sum synkty-* > ../sums-b
+          cd ..
+          cat sums-a
+          if ! cmp -s sums-a sums-b; then
+            echo "::error::release artifacts are not reproducible across two clean builds"
+            diff sums-a sums-b || true
+            exit 1
+          fi
+
+      - name: SBOM, twice, and compare
+        run: |
+          set -euo pipefail
+          epoch=$(git log -1 --format=%ct "$GITHUB_SHA")
+          python3 scripts/sbom.py --epoch "$epoch" --out dist-a/sbom.cdx.json
+          python3 scripts/sbom.py --epoch "$epoch" --out dist-b/sbom.cdx.json
+          cmp dist-a/sbom.cdx.json dist-b/sbom.cdx.json
+          echo "SBOM identical across builds: $(sha256sum dist-a/sbom.cdx.json | cut -c1-16)…"
+
+      - name: Checksums over every released file
+        run: |
+          set -euo pipefail
+          cd dist-a
+          sha256sum synkty-* sbom.cdx.json > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            dist-a/synkty-*
+            dist-a/sbom.cdx.json
+            dist-a/SHA256SUMS
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ github.ref_name }}
+          path: dist-a/*
+          if-no-files-found: error
