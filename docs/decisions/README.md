@@ -57,4 +57,4 @@ Each with the reason it lost. This is the part that stops the same debate from r
 | [0010](0010-membership-epoch.md) | Membership is per (vault, device) at an epoch; a same-epoch fork is refused | proposed | 2026-12-07 |
 | [0011](0011-vault-key-wrapping.md) | The vault key is wrapped per member, at the membership epoch, under an ephemeral X25519 secret | proposed | 2026-12-08 |
 | [0012](0012-offline-owner-recovery.md) | Recovery returns the vault key and nothing else, from words kept offline | proposed | 2026-12-07 |
-| [0013](0013-keyless-release-attestation.md) | Releases are attested with build provenance, not signed with an offline key | proposed | 2026-12-10 |
+| [0013](0013-keyless-release-attestation.md) | Releases are attested with build provenance, not signed with an offline key | accepted | 2026-12-10 |
