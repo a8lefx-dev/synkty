@@ -1361,7 +1361,26 @@ fn usage() -> String {
     .join("\n")
 }
 
+/// Restore the SIGPIPE disposition Rust sets to `SIG_IGN` before `main` runs.
+///
+/// With SIGPIPE ignored, a write to a pipe whose reader has exited returns `EPIPE`, and
+/// `println!` turns that into a panic with a backtrace — so `synkty help | head -1` prints a
+/// stack dump instead of ending. Restoring the default makes this binary die silently when its
+/// reader goes away, which is what every other Unix filter does, and lets a shell see 141.
+///
+/// This is deliberately the whole fix: the alternative is checking the `Result` of all ~100
+/// `println!` calls, which would have to stay correct forever as output is added.
+fn restore_default_sigpipe() {
+    #[cfg(unix)]
+    // SAFETY: `signal` with `SIG_DFL` installs no handler; it only changes a disposition the
+    // runtime set, and it runs before any thread other than this one exists.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn main() -> ExitCode {
+    restore_default_sigpipe();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(code) => code,
