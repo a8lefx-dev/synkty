@@ -604,6 +604,7 @@ dependencies = [
 name = "synkty-cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "postcard",
  "serde",
  "synkty-identity",
