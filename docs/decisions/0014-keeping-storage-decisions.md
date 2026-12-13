@@ -1,6 +1,6 @@
 # 0014 — 0.2 Keeping: the storage and log decisions that gate the build
 
-- **Status:** proposed
+- **Status:** accepted
 - **Date:** 2026-12-12
 - **Supersedes:** none
 - **Touches:** `docs/plan.md` §0.2 (the founder-decision list), `docs/log-format.md` §13 (the blocking
@@ -20,8 +20,8 @@ their vectors. Nine decisions, then, not six — the draft's own open items are 
 already carries a proposed answer written when the draft was.
 
 Each is stated as a question, the options, a recommendation with its reason, the checklist item it
-blocks, and what changing it later costs. They can be accepted together or one at a time; the
-recommendation is what this PR proposes, not what it has decided.
+blocks, and what changing it later costs. They were accepted together on 2026-12-12, so each
+recommendation below is the decision, and a later change to one is a new ADR that supersedes it.
 
 ## D1 — Where a vault's own bytes live
 
