@@ -18,6 +18,7 @@ use synkty_identity::recovery::{
     self, open_vault_key, seal_vault_key, RecoveryError, RecoveryMaterial, SignedRecovery,
 };
 use synkty_identity::role::Op;
+use synkty_identity::store::{Store, SCHEMA_VERSION};
 use synkty_identity::{
     revocation, DeviceId, DeviceKey, DeviceRecord, EncryptionKey, RevocationList, SignedGrant,
     SignedRecord, SignedRevocations, DEVICE_ID_PAYLOAD_BYTES,
@@ -756,6 +757,22 @@ fn pair_join(
     }
 }
 
+/// `vault init <dir>`: make a vault, or report the one that is already there.
+///
+/// Idempotent on purpose. A script that runs `init` before every command must not have to check
+/// whether it already ran, and a second run that re-created the store would destroy the history it
+/// was meant to protect. What the command will not do is adopt a `.synkty/` that is not ours: the
+/// refusal names the directory and writes nothing.
+fn vault_init(dir: &str) -> Result<ExitCode, String> {
+    let vault = PathBuf::from(dir);
+    let (store, created) = Store::open_or_create(&vault).map_err(|e| e.to_string())?;
+    println!("vault        {}", vault.display());
+    println!("store        {}", store.root().display());
+    println!("schema       {SCHEMA_VERSION}");
+    println!("created      {}", if created { "yes" } else { "no" });
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Options for `vault check`.
 struct VaultOptions {
     vault: String,
@@ -1340,6 +1357,8 @@ fn usage() -> String {
         "  synkty devices                list devices trusted by this one",
         "  synkty devices add <id> <name>  trust a device after comparing fingerprints",
         "  synkty devices revoke <id>    stop trusting a device, and write the signed record",
+        "  synkty vault init <dir>       make <dir> a vault, or report the one already there",
+        "                                (idempotent; refuses a .synkty that is not ours)",
         "  synkty vault check --vault <hex> --path <path> [--op read]",
         "                                decide whether this device may act on a vault path",
         "  synkty pair offer --listen <addr>  show a six-word code and wait for one other device",
@@ -1547,6 +1566,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             println!("valid        {} .. {}", grant.issued_at, grant.expires_at);
             Ok(ExitCode::SUCCESS)
         }
+        ["vault", "init", dir] => vault_init(dir),
+        ["vault", "init", ..] => Err("vault init takes exactly one directory".into()),
         ["vault", "check", rest @ ..] => {
             let options = VaultOptions::parse(rest)?;
             vault_check(&config, &options)

@@ -21,6 +21,7 @@
 //! 7. no empty segment (`a//b`)
 //! 8. no `.` and no `..` segment
 //! 9. every segment at most [`MAX_COMPONENT_BYTES`] bytes
+//! 10. the first segment is not [`RESERVED_SEGMENT`], the vault's own store
 
 use unicode_normalization::is_nfc;
 
@@ -29,6 +30,11 @@ pub const MAX_PATH_BYTES: usize = 4096;
 
 /// Longest accepted single segment, in bytes of UTF-8 (`docs/log-format.md` §5).
 pub const MAX_COMPONENT_BYTES: usize = 255;
+
+/// The name the vault's own store occupies, and the one segment a synced path may never start with
+/// (`docs/decisions/0014-keeping-storage-decisions.md` D1). Reserving it here rather than in the
+/// scanner is the point: a rule the scan has to remember is a rule one caller will forget.
+pub const RESERVED_SEGMENT: &str = ".synkty";
 
 /// Why a path was refused. Each variant names the rule that failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +64,8 @@ pub enum PathError {
     DriveLetter,
     /// A single segment is longer than [`MAX_COMPONENT_BYTES`].
     ComponentTooLong(usize),
+    /// The first segment is [`RESERVED_SEGMENT`]: the vault's own store is not user content.
+    ReservedSegment,
 }
 
 impl std::fmt::Display for PathError {
@@ -85,6 +93,10 @@ impl std::fmt::Display for PathError {
                     "a path segment is {n} bytes, limit is {MAX_COMPONENT_BYTES}"
                 )
             }
+            PathError::ReservedSegment => write!(
+                f,
+                "path names the vault's own store; `{RESERVED_SEGMENT}` is reserved and never synced"
+            ),
         }
     }
 }
@@ -128,7 +140,7 @@ fn check(path: &str, allow_empty: bool) -> Result<(), PathError> {
     if let Some(c) = path.chars().find(|c| c.is_control()) {
         return Err(PathError::Control(c));
     }
-    for segment in path.split('/') {
+    for (index, segment) in path.split('/').enumerate() {
         if segment.is_empty() {
             return Err(PathError::EmptySegment);
         }
@@ -144,6 +156,10 @@ fn check(path: &str, allow_empty: bool) -> Result<(), PathError> {
         }
         if segment.len() > MAX_COMPONENT_BYTES {
             return Err(PathError::ComponentTooLong(segment.len()));
+        }
+        // Only the first segment can be the store: a nested `.synkty` is somebody's notes folder.
+        if index == 0 && segment == RESERVED_SEGMENT {
+            return Err(PathError::ReservedSegment);
         }
     }
     Ok(())
@@ -202,6 +218,26 @@ mod tests {
                 rule: "accept: a colon inside a segment is not a drive letter",
                 path: "notes/12:30 standup.md",
                 verdict: Ok(()),
+            },
+            Vector {
+                rule: "accept: a longer name that begins with the reserved one",
+                path: ".synktyish/notes.md",
+                verdict: Ok(()),
+            },
+            Vector {
+                rule: "accept: the reserved name is only reserved as the first segment",
+                path: "notes/.synkty/inside.md",
+                verdict: Ok(()),
+            },
+            Vector {
+                rule: "reject: the vault's own store as a synced path",
+                path: ".synkty/objects/ab",
+                verdict: Err(ReservedSegment),
+            },
+            Vector {
+                rule: "reject: the store directory itself",
+                path: ".synkty",
+                verdict: Err(ReservedSegment),
             },
             Vector {
                 rule: "reject: empty",
@@ -306,6 +342,7 @@ mod tests {
             "DotDotSegment",
             "DriveLetter",
             "ComponentTooLong",
+            "ReservedSegment",
         ] {
             assert!(
                 seen.iter().any(|s| s == expected),
@@ -326,6 +363,10 @@ mod tests {
             Err(PathError::DotDotSegment)
         );
         assert_eq!(validate_prefix("inbox//x"), Err(PathError::EmptySegment));
+        assert_eq!(
+            validate_prefix(".synkty/objects"),
+            Err(PathError::ReservedSegment)
+        );
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub mod path;
 pub mod recovery;
 pub mod revocation;
 pub mod role;
+pub mod store;
 pub mod wordlist;
 pub mod wrapping;
 

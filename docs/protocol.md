@@ -373,6 +373,12 @@ listed, because the order decides which error a caller sees.
 | 10 | no `..` segment | `notes/today.md` | `notes/../../etc/passwd` |
 | 11 | not a drive letter | `notes/12:30 standup.md` | `C:/Users/a.md` |
 | 12 | each segment at most 255 bytes | 255 bytes | 256 bytes |
+| 13 | the first segment is not `.synkty`, the vault's own store (ADR 0014) | `.synktyish/notes.md` | `.synkty/objects/ab` |
+
+Rule 13 keeps the store out of reach of synced content: `.synkty/` holds the objects, log,
+checkpoints and trash (`docs/decisions/0014-keeping-storage-decisions.md` D1), so a path naming
+it is refused rather than synced. Only the **first** segment is reserved — a nested `.synkty`
+is somebody's notes folder, and refusing it would break vaults that already have one.
 
 A backslash anywhere is refused, so a UNC prefix is refused at rule 4 before it is ever considered
 a path. A colon inside a segment is legal (`12:30 standup.md`); only a whole segment of one ASCII
