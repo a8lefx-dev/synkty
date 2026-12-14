@@ -445,10 +445,16 @@ mod tests {
         let material = RecoveryMaterial::generate();
         let words = material.to_words();
         let rendered = format!("{material:?}");
-        assert!(rendered.contains("<redacted>"));
-        for word in words.split_whitespace().take(3) {
-            assert!(!rendered.contains(word), "{rendered} leaked {word}");
-        }
+        // The rendering is one fixed string: nothing of the material, and nothing that varies with
+        // it. Asserted exactly rather than by scanning the rendering for words, because the type's
+        // own name carries English words — "over" sits inside "Recovery" — and a substring scan
+        // therefore fails on a random phrase containing one of them. It did, once, on a phrase whose
+        // third word was "over": the test reported its own type name as a leak.
+        assert_eq!(rendered, "RecoveryMaterial(<redacted>)");
+        assert!(
+            !words.is_empty(),
+            "a generated phrase is never empty, so the rendering above is the only output"
+        );
     }
 
     #[test]
