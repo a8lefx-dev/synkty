@@ -55,6 +55,16 @@ pub enum StoreError {
     NotAStore { path: PathBuf, why: String },
     /// `.synkty/schema` names a version this binary does not speak.
     Schema { path: PathBuf, found: String },
+    /// A content address that is not 64 lowercase hex characters.
+    BadHash { text: String, why: &'static str },
+    /// The store has no object under that address.
+    MissingObject { hash: String },
+    /// The bytes under that address do not hash to it. Refused, never repaired in place.
+    CorruptObject {
+        hash: String,
+        found: String,
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -71,11 +81,74 @@ impl fmt::Display for StoreError {
                 "{} says {found:?}; this binary writes and reads schema {SCHEMA_VERSION}",
                 path.display()
             ),
+            StoreError::BadHash { text, why } => {
+                write!(f, "{text:?} is not a content address: {why}")
+            }
+            StoreError::MissingObject { hash } => write!(f, "no object {hash} in this vault"),
+            StoreError::CorruptObject { hash, found, path } => write!(
+                f,
+                "object {hash} does not hash to its name (found {found}) at {}",
+                path.display()
+            ),
         }
     }
 }
 
 impl std::error::Error for StoreError {}
+
+/// The address of one object: 64 lowercase hex characters of BLAKE3 over its bytes.
+///
+/// A newtype rather than a `String` so that "this is a content address" is checked once, where it
+/// enters the program, and not at every use. Uppercase is refused on purpose: two spellings of one
+/// address is two keys for one object, and the store would grow a duplicate the reader cannot see.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ObjectHash(String);
+
+impl ObjectHash {
+    /// The address of these bytes.
+    pub fn of(bytes: &[u8]) -> Self {
+        let mut out = String::with_capacity(64);
+        for byte in blake3::hash(bytes).as_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        Self(out)
+    }
+
+    /// Parse an address a caller typed or read from disk.
+    pub fn parse(text: &str) -> Result<Self, StoreError> {
+        let text = text.trim();
+        if text.len() != 64 {
+            return Err(StoreError::BadHash {
+                text: text.to_string(),
+                why: "it is not 64 hex characters",
+            });
+        }
+        if !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(StoreError::BadHash {
+                text: text.to_string(),
+                why: "it is not lowercase hex",
+            });
+        }
+        Ok(Self(text.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn suffix(&self) -> &str {
+        &self.0[2..]
+    }
+}
+
+impl fmt::Display for ObjectHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 /// An open vault store: the reserved directory, already verified.
 #[derive(Debug, Clone)]
@@ -92,6 +165,20 @@ impl Store {
     /// Path of one of the store's own directories, e.g. `objects`.
     pub fn dir(&self, name: &str) -> PathBuf {
         self.root.join(name)
+    }
+
+    /// Open a store that must already exist. Reading a vault never creates one.
+    pub fn open(vault: &Path) -> Result<Self, StoreError> {
+        let root = vault.join(STORE_DIR);
+        if !root.exists() {
+            return Err(StoreError::NotAStore {
+                path: root,
+                why: "there is no store here yet; run `synkty vault init` first".to_string(),
+            });
+        }
+        let store = Self { root };
+        store.verify()?;
+        Ok(store)
     }
 
     /// Open the store inside `vault`, creating it if it does not exist yet.
@@ -149,6 +236,92 @@ impl Store {
         writeln!(file, "{SCHEMA_PREFIX}\t{SCHEMA_VERSION}").map_err(|e| Self::io(&schema, e))?;
         file.sync_all().map_err(|e| Self::io(&schema, e))?;
         Ok(())
+    }
+
+    /// Store `bytes` and return their address, plus whether this call created the object.
+    ///
+    /// Content-addressed means the name is the content: writing the same bytes twice is one
+    /// object (the second call reports `created = false`), and a reader can always check that
+    /// what it got is what it asked for. The write is a temporary in the same directory, an
+    /// fsync, an atomic rename, then an fsync of the directory — the same order every mutation
+    /// will use, kept small enough here to be obviously right.
+    pub fn put(&self, bytes: &[u8]) -> Result<(ObjectHash, bool), StoreError> {
+        let hash = ObjectHash::of(bytes);
+        let path = self.object_path(&hash);
+        if path.exists() {
+            // Never silently replace an object: if it is damaged, the caller must be told, not
+            // given a repaired store that a later verify cannot explain.
+            self.get(&hash)?;
+            return Ok((hash, false));
+        }
+        let dir = path.parent().expect("object path has a directory");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| Self::io(dir, e))?;
+        let temp = dir.join(format!(".tmp-{}-{}", std::process::id(), hash.suffix()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(|e| Self::io(&temp, e))?;
+        file.write_all(bytes).map_err(|e| Self::io(&temp, e))?;
+        file.sync_all().map_err(|e| Self::io(&temp, e))?;
+        drop(file);
+        fs::rename(&temp, &path).map_err(|e| Self::io(&path, e))?;
+        let dir_handle = fs::File::open(dir).map_err(|e| Self::io(dir, e))?;
+        dir_handle.sync_all().map_err(|e| Self::io(dir, e))?;
+        Ok((hash, true))
+    }
+
+    /// Read the object at `hash`, refusing rather than returning bytes that do not match.
+    pub fn get(&self, hash: &ObjectHash) -> Result<Vec<u8>, StoreError> {
+        let path = self.object_path(hash);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::MissingObject {
+                    hash: hash.as_str().to_string(),
+                })
+            }
+            Err(e) => return Err(Self::io(&path, e)),
+        };
+        let found = ObjectHash::of(&bytes);
+        if &found != hash {
+            return Err(StoreError::CorruptObject {
+                hash: hash.as_str().to_string(),
+                found: found.as_str().to_string(),
+                path,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Where one object lives: `objects/<first two hex>/<rest>`, so no directory holds all of them.
+    pub fn object_path(&self, hash: &ObjectHash) -> PathBuf {
+        self.dir("objects").join(&hash.0[..2]).join(&hash.0[2..])
+    }
+
+    /// How many objects the store holds. Walks the fan-out directories, so the caller does not
+    /// have to know the layout.
+    pub fn count_objects(&self) -> Result<usize, StoreError> {
+        let objects = self.dir("objects");
+        let mut count = 0;
+        for shard in fs::read_dir(&objects).map_err(|e| Self::io(&objects, e))? {
+            let shard = shard.map_err(|e| Self::io(&objects, e))?;
+            if !shard.path().is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path()).map_err(|e| Self::io(&shard.path(), e))? {
+                let entry = entry.map_err(|e| Self::io(&shard.path(), e))?;
+                if entry.path().is_file() {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
     }
 
     fn verify(&self) -> Result<(), StoreError> {
@@ -325,6 +498,103 @@ mod tests {
             !store.dir("log").exists(),
             "nothing was recreated behind the refusal"
         );
+    }
+
+    #[test]
+    fn the_same_bytes_are_one_object_and_the_second_write_says_so() {
+        let base = scratch("dedupe");
+        let (store, _) = Store::open_or_create(&base.join("v")).expect("create");
+
+        let (first, created) = store.put(b"# First note\n").expect("put");
+        assert!(created, "the first write creates the object");
+        let (second, created_again) = store.put(b"# First note\n").expect("put again");
+        assert!(!created_again, "the second write creates nothing");
+        assert_eq!(first, second, "the address is the content");
+        assert_eq!(
+            store.count_objects().expect("count"),
+            1,
+            "one object, not two"
+        );
+
+        // The address is BLAKE3, spelled lowercase, and the path is the fan-out form.
+        assert_eq!(first.as_str().len(), 64);
+        assert!(first
+            .as_str()
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        let path = store.object_path(&first);
+        assert!(path.ends_with(format!("{}/{}", &first.as_str()[..2], &first.as_str()[2..])));
+        assert!(path.is_file());
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path).unwrap().permissions())
+                & 0o777,
+            0o600,
+            "an object is private"
+        );
+    }
+
+    #[test]
+    fn what_comes_back_is_what_went_in() {
+        let base = scratch("roundtrip");
+        let (store, _) = Store::open_or_create(&base.join("v")).expect("create");
+        let content = b"# First note\n\n- one\n- two\n";
+        let (hash, _) = store.put(content).expect("put");
+        assert_eq!(store.get(&hash).expect("get"), content);
+
+        // Two different contents, two different addresses, both readable.
+        let (other, _) = store.put(b"something else").expect("put");
+        assert_ne!(hash, other);
+        assert_eq!(store.get(&other).expect("get"), b"something else");
+    }
+
+    #[test]
+    fn a_flipped_byte_is_a_named_corruption_not_a_silent_read() {
+        let base = scratch("corrupt");
+        let (store, _) = Store::open_or_create(&base.join("v")).expect("create");
+        let (hash, _) = store.put(b"# First note\n").expect("put");
+
+        let path = store.object_path(&hash);
+        let mut bytes = fs::read(&path).expect("read object");
+        bytes[2] ^= 0x01;
+        fs::write(&path, &bytes).expect("damage object");
+
+        let err = store
+            .get(&hash)
+            .expect_err("a damaged object must be refused");
+        let text = err.to_string();
+        assert!(
+            text.contains(hash.as_str()),
+            "the refusal names the address: {text}"
+        );
+        assert!(text.contains("does not hash to its name"), "{text}");
+        // And a second put does not quietly overwrite the damage.
+        let err = store
+            .put(b"# First note\n")
+            .expect_err("put must not repair in place");
+        assert!(matches!(err, StoreError::CorruptObject { .. }), "{err}");
+    }
+
+    #[test]
+    fn an_address_that_is_not_hex_is_refused_before_it_names_a_file() {
+        for bad in ["", "abc", &"A".repeat(64), &"g".repeat(64)] {
+            let err = ObjectHash::parse(bad).expect_err("must refuse");
+            assert!(
+                matches!(err, StoreError::BadHash { .. }),
+                "{bad:?} -> {err}"
+            );
+        }
+        let ok = ObjectHash::parse(&"a".repeat(64)).expect("64 lowercase hex");
+        assert_eq!(ok.as_str().len(), 64);
+    }
+
+    #[test]
+    fn an_address_with_no_object_is_missing_by_name() {
+        let base = scratch("missing");
+        let (store, _) = Store::open_or_create(&base.join("v")).expect("create");
+        let hash = ObjectHash::parse(&"0".repeat(64)).expect("well formed");
+        let err = store.get(&hash).expect_err("nothing is stored there");
+        assert!(err.to_string().contains("no object"), "{err}");
+        assert!(err.to_string().contains(hash.as_str()));
     }
 
     #[test]

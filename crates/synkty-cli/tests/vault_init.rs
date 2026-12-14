@@ -40,12 +40,15 @@ fn synkty(decoy: &Path, args: &[&str]) -> Outcome {
     }
 }
 
-fn field<'a>(stdout: &'a str, name: &str) -> &'a str {
-    stdout
-        .lines()
-        .find_map(|l| l.strip_prefix(&format!("{name}      ")))
-        .unwrap_or_else(|| panic!("no {name} line in output:\n{stdout}"))
-        .trim()
+fn field(stdout: &str, name: &str) -> String {
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix(name) {
+            if rest.starts_with(' ') {
+                return rest.trim().to_string();
+            }
+        }
+    }
+    panic!("no {name} line in output:\n{stdout}")
 }
 
 #[test]

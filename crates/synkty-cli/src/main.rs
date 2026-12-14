@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use synkty_identity::access::{authorise, AccessError, AccessRequest};
@@ -18,7 +18,7 @@ use synkty_identity::recovery::{
     self, open_vault_key, seal_vault_key, RecoveryError, RecoveryMaterial, SignedRecovery,
 };
 use synkty_identity::role::Op;
-use synkty_identity::store::{Store, SCHEMA_VERSION};
+use synkty_identity::store::{ObjectHash, Store, SCHEMA_VERSION};
 use synkty_identity::{
     revocation, DeviceId, DeviceKey, DeviceRecord, EncryptionKey, RevocationList, SignedGrant,
     SignedRecord, SignedRevocations, DEVICE_ID_PAYLOAD_BYTES,
@@ -757,6 +757,41 @@ fn pair_join(
     }
 }
 
+/// `vault blob put <vault dir> <file>`: store one file's bytes, addressed by their own hash.
+///
+/// The address is printed either way; `stored yes|no` says whether this call created the object,
+/// so a caller can tell a fresh write from a deduplicated one without hashing anything itself.
+fn vault_blob_put(args: &[&str]) -> Result<ExitCode, String> {
+    let [dir, file] = args else {
+        return Err("vault blob put takes <vault dir> <file>".into());
+    };
+    let bytes = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let (store, _) = Store::open_or_create(Path::new(dir)).map_err(|e| e.to_string())?;
+    let (hash, created) = store.put(&bytes).map_err(|e| e.to_string())?;
+    println!("hash         {hash}");
+    println!("bytes        {}", bytes.len());
+    println!("stored       {}", if created { "yes" } else { "no" });
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `vault blob get <vault dir> <hash>`: the object's bytes on stdout, or a refusal by name.
+///
+/// The bytes are verified against the address before anything is written, so a caller piping this
+/// into a restore never receives content the store cannot vouch for.
+fn vault_blob_get(args: &[&str]) -> Result<ExitCode, String> {
+    let [dir, text] = args else {
+        return Err("vault blob get takes <vault dir> <hash>".into());
+    };
+    let store = Store::open(Path::new(dir)).map_err(|e| e.to_string())?;
+    let hash = ObjectHash::parse(text).map_err(|e| e.to_string())?;
+    let bytes = store.get(&hash).map_err(|e| e.to_string())?;
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    out.write_all(&bytes).map_err(|e| format!("stdout: {e}"))?;
+    out.flush().map_err(|e| format!("stdout: {e}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `vault init <dir>`: make a vault, or report the one that is already there.
 ///
 /// Idempotent on purpose. A script that runs `init` before every command must not have to check
@@ -1359,6 +1394,8 @@ fn usage() -> String {
         "  synkty devices revoke <id>    stop trusting a device, and write the signed record",
         "  synkty vault init <dir>       make <dir> a vault, or report the one already there",
         "                                (idempotent; refuses a .synkty that is not ours)",
+        "  synkty vault blob put <dir> <file>  store one file's bytes by their BLAKE3 address",
+        "  synkty vault blob get <dir> <hash>  write that object back out, verified, on stdout",
         "  synkty vault check --vault <hex> --path <path> [--op read]",
         "                                decide whether this device may act on a vault path",
         "  synkty pair offer --listen <addr>  show a six-word code and wait for one other device",
@@ -1566,6 +1603,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             println!("valid        {} .. {}", grant.issued_at, grant.expires_at);
             Ok(ExitCode::SUCCESS)
         }
+        ["vault", "blob", "put", rest @ ..] => vault_blob_put(rest),
+        ["vault", "blob", "get", rest @ ..] => vault_blob_get(rest),
         ["vault", "init", dir] => vault_init(dir),
         ["vault", "init", ..] => Err("vault init takes exactly one directory".into()),
         ["vault", "check", rest @ ..] => {
