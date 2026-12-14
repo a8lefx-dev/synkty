@@ -70,14 +70,14 @@ fn the_same_bytes_twice_is_one_object_and_the_same_address() {
     let v = vault.to_str().unwrap();
     let f = file.to_str().unwrap();
 
-    let first = synkty(&base, &["vault", "blob", "put", v, f]);
+    let first = synkty(&base, &["--vault", v, "vault", "blob", "put", f]);
     assert!(first.ok, "put failed: {}", first.stderr);
     let hash = field(&first.stdout, "hash");
     assert_eq!(hash.len(), 64);
     assert_eq!(field(&first.stdout, "stored"), "yes");
     assert_eq!(objects_in(&vault), 1);
 
-    let second = synkty(&base, &["vault", "blob", "put", v, f]);
+    let second = synkty(&base, &["--vault", v, "vault", "blob", "put", f]);
     assert!(second.ok, "second put failed: {}", second.stderr);
     assert_eq!(
         field(&second.stdout, "hash"),
@@ -101,11 +101,14 @@ fn what_comes_back_is_what_went_in() {
     fs::write(&file, content).expect("note");
     let v = vault.to_str().unwrap();
 
-    let put = synkty(&base, &["vault", "blob", "put", v, file.to_str().unwrap()]);
+    let put = synkty(
+        &base,
+        &["--vault", v, "vault", "blob", "put", file.to_str().unwrap()],
+    );
     assert!(put.ok, "{}", put.stderr);
     let hash = field(&put.stdout, "hash");
 
-    let get = synkty(&base, &["vault", "blob", "get", v, &hash]);
+    let get = synkty(&base, &["--vault", v, "vault", "blob", "get", &hash]);
     assert!(get.ok, "get failed: {}", get.stderr);
     assert_eq!(
         get.stdout, content,
@@ -120,7 +123,10 @@ fn a_damaged_object_is_refused_by_name_not_handed_over() {
     let file = base.join("note.md");
     fs::write(&file, b"# First note\n").expect("note");
     let v = vault.to_str().unwrap();
-    let put = synkty(&base, &["vault", "blob", "put", v, file.to_str().unwrap()]);
+    let put = synkty(
+        &base,
+        &["--vault", v, "vault", "blob", "put", file.to_str().unwrap()],
+    );
     assert!(put.ok, "{}", put.stderr);
     let hash = field(&put.stdout, "hash");
 
@@ -133,7 +139,7 @@ fn a_damaged_object_is_refused_by_name_not_handed_over() {
     bytes[1] ^= 0x01;
     fs::write(&object, &bytes).expect("damage");
 
-    let get = synkty(&base, &["vault", "blob", "get", v, &hash]);
+    let get = synkty(&base, &["--vault", v, "vault", "blob", "get", &hash]);
     assert!(!get.ok, "a damaged object was returned anyway");
     assert!(get.stdout.is_empty(), "no bytes are emitted on a refusal");
     assert!(
@@ -152,15 +158,22 @@ fn a_damaged_object_is_refused_by_name_not_handed_over() {
 fn an_address_that_is_not_hex_is_refused_before_a_file_is_opened() {
     let base = scratch("badhash");
     let vault = base.join("v");
-    assert!(synkty(&base, &["vault", "init", vault.to_str().unwrap()]).ok);
+    assert!(
+        synkty(
+            &base,
+            &["--vault", vault.to_str().unwrap(), "vault", "init"]
+        )
+        .ok
+    );
 
     let get = synkty(
         &base,
         &[
+            "--vault",
+            vault.to_str().unwrap(),
             "vault",
             "blob",
             "get",
-            vault.to_str().unwrap(),
             "NOT-A-HASH",
         ],
     );
@@ -180,10 +193,11 @@ fn reading_a_directory_that_is_not_a_vault_says_so() {
     let get = synkty(
         &base,
         &[
+            "--vault",
+            plain.to_str().unwrap(),
             "vault",
             "blob",
             "get",
-            plain.to_str().unwrap(),
             &"0".repeat(64),
         ],
     );

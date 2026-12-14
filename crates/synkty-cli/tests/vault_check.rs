@@ -91,7 +91,7 @@ fn check(config: &Path, op: &str) -> Outcome {
         &[
             "vault",
             "check",
-            "--vault",
+            "--vault-id",
             &hex(&VAULT),
             "--path",
             "notes/today.md",
