@@ -34,6 +34,42 @@ struct Config {
     dir: PathBuf,
 }
 
+/// Pull one `<flag> <dir>` / `<flag>=<dir>` occurrence out of `args`.
+///
+/// Global means global: the flag works before and after the subcommand. Given twice is a typo, not
+/// an intention, so it is refused rather than resolved last-wins. `--config` and `--vault` share
+/// this so the two cannot drift in spelling or in how a repeat is handled.
+fn take_dir_flag(args: &[String], flag: &str) -> Result<(Option<PathBuf>, Vec<String>), String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut iter = args.iter();
+    let with_value = format!("{flag}=");
+    while let Some(arg) = iter.next() {
+        let value: Option<&str> = if arg == flag {
+            Some(
+                iter.next()
+                    .ok_or_else(|| format!("{flag} needs a directory"))?
+                    .as_str(),
+            )
+        } else {
+            arg.strip_prefix(&with_value)
+        };
+        match value {
+            Some(v) => {
+                if v.is_empty() {
+                    return Err(format!("{flag} needs a directory"));
+                }
+                if dir.is_some() {
+                    return Err(format!("{flag} was given more than once"));
+                }
+                dir = Some(PathBuf::from(v));
+            }
+            None => rest.push(arg.clone()),
+        }
+    }
+    Ok((dir, rest))
+}
+
 impl Config {
     /// The default: `$XDG_CONFIG_HOME/synkty`, falling back to `$HOME/.config/synkty`.
     fn from_env() -> Self {
@@ -48,38 +84,9 @@ impl Config {
         }
     }
 
-    /// Pull `--config <dir>` or `--config=<dir>` out of the arguments, wherever it appears.
-    ///
-    /// Global means global: it works before the subcommand (`synkty --config d identity show`) and
-    /// after it (`synkty identity show --config d`). Given twice is a typo, not an intention, so it
-    /// is refused rather than resolved last-wins.
+    /// `--config <dir>`, extracted once, wherever it appears.
     fn from_args(args: &[String]) -> Result<(Self, Vec<String>), String> {
-        let mut dir: Option<PathBuf> = None;
-        let mut rest: Vec<String> = Vec::new();
-        let mut iter = args.iter();
-        while let Some(arg) = iter.next() {
-            let value: Option<&str> = if arg == "--config" {
-                Some(
-                    iter.next()
-                        .ok_or_else(|| "--config needs a directory".to_string())?
-                        .as_str(),
-                )
-            } else {
-                arg.strip_prefix("--config=")
-            };
-            match value {
-                Some(v) => {
-                    if v.is_empty() {
-                        return Err("--config needs a directory".into());
-                    }
-                    if dir.is_some() {
-                        return Err("--config was given more than once".into());
-                    }
-                    dir = Some(PathBuf::from(v));
-                }
-                None => rest.push(arg.clone()),
-            }
-        }
+        let (dir, rest) = take_dir_flag(args, "--config")?;
         Ok((dir.map_or_else(Self::from_env, |dir| Self { dir }), rest))
     }
 
@@ -757,16 +764,22 @@ fn pair_join(
     }
 }
 
-/// `vault blob put <vault dir> <file>`: store one file's bytes, addressed by their own hash.
+/// The vault directory a command needs, from the global `--vault`.
+fn require_vault<'a>(vault: Option<&'a Path>, what: &str) -> Result<&'a Path, String> {
+    vault.ok_or_else(|| format!("{what} needs --vault <dir>"))
+}
+
+/// `--vault <dir> vault blob put <file>`: store one file's bytes, addressed by their own hash.
 ///
 /// The address is printed either way; `stored yes|no` says whether this call created the object,
 /// so a caller can tell a fresh write from a deduplicated one without hashing anything itself.
-fn vault_blob_put(args: &[&str]) -> Result<ExitCode, String> {
-    let [dir, file] = args else {
-        return Err("vault blob put takes <vault dir> <file>".into());
+fn vault_blob_put(vault: Option<&Path>, args: &[&str]) -> Result<ExitCode, String> {
+    let [file] = args else {
+        return Err("vault blob put takes exactly one file (and --vault <dir>)".into());
     };
+    let dir = require_vault(vault, "vault blob put")?;
     let bytes = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
-    let (store, _) = Store::open_or_create(Path::new(dir)).map_err(|e| e.to_string())?;
+    let (store, _) = Store::open_or_create(dir).map_err(|e| e.to_string())?;
     let (hash, created) = store.put(&bytes).map_err(|e| e.to_string())?;
     println!("hash         {hash}");
     println!("bytes        {}", bytes.len());
@@ -774,15 +787,16 @@ fn vault_blob_put(args: &[&str]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `vault blob get <vault dir> <hash>`: the object's bytes on stdout, or a refusal by name.
+/// `--vault <dir> vault blob get <hash>`: the object's bytes on stdout, or a refusal by name.
 ///
 /// The bytes are verified against the address before anything is written, so a caller piping this
 /// into a restore never receives content the store cannot vouch for.
-fn vault_blob_get(args: &[&str]) -> Result<ExitCode, String> {
-    let [dir, text] = args else {
-        return Err("vault blob get takes <vault dir> <hash>".into());
+fn vault_blob_get(vault: Option<&Path>, args: &[&str]) -> Result<ExitCode, String> {
+    let [text] = args else {
+        return Err("vault blob get takes exactly one hash (and --vault <dir>)".into());
     };
-    let store = Store::open(Path::new(dir)).map_err(|e| e.to_string())?;
+    let dir = require_vault(vault, "vault blob get")?;
+    let store = Store::open(dir).map_err(|e| e.to_string())?;
     let hash = ObjectHash::parse(text).map_err(|e| e.to_string())?;
     let bytes = store.get(&hash).map_err(|e| e.to_string())?;
     let stdout = std::io::stdout();
@@ -792,15 +806,18 @@ fn vault_blob_get(args: &[&str]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `vault init <dir>`: make a vault, or report the one that is already there.
+/// `--vault <dir> vault init`: make a vault, or report the one that is already there.
 ///
 /// Idempotent on purpose. A script that runs `init` before every command must not have to check
 /// whether it already ran, and a second run that re-created the store would destroy the history it
 /// was meant to protect. What the command will not do is adopt a `.synkty/` that is not ours: the
 /// refusal names the directory and writes nothing.
-fn vault_init(dir: &str) -> Result<ExitCode, String> {
-    let vault = PathBuf::from(dir);
-    let (store, created) = Store::open_or_create(&vault).map_err(|e| e.to_string())?;
+fn vault_init(vault: Option<&Path>, args: &[&str]) -> Result<ExitCode, String> {
+    if !args.is_empty() {
+        return Err("vault init takes no arguments; name the vault with --vault <dir>".into());
+    }
+    let vault = require_vault(vault, "vault init")?;
+    let (store, created) = Store::open_or_create(vault).map_err(|e| e.to_string())?;
     println!("vault        {}", vault.display());
     println!("store        {}", store.root().display());
     println!("schema       {SCHEMA_VERSION}");
@@ -833,7 +850,7 @@ impl VaultOptions {
                     .ok_or_else(|| format!("{flag} needs a value"))
             };
             match flag {
-                "--vault" => vault = Some(value()?),
+                "--vault-id" => vault = Some(value()?),
                 "--path" => path = Some(value()?),
                 "--op" => {
                     let text = value()?;
@@ -846,7 +863,7 @@ impl VaultOptions {
             }
         }
         Ok(VaultOptions {
-            vault: vault.ok_or("vault check needs --vault <32 hex characters>")?,
+            vault: vault.ok_or("vault check needs --vault-id <32 hex characters>")?,
             path: path.ok_or("vault check needs --path <path inside the vault>")?,
             op: op.unwrap_or(Op::Read),
         })
@@ -858,10 +875,10 @@ fn parse_vault_id(text: &str) -> Result<[u8; 16], String> {
         .step_by(2)
         .map(|i| u8::from_str_radix(text.get(i..i + 2).unwrap_or("zz"), 16))
         .collect();
-    let bytes = bytes.map_err(|_| format!("--vault is not hex: {text}"))?;
+    let bytes = bytes.map_err(|_| format!("--vault-id is not hex: {text}"))?;
     bytes.try_into().map_err(|_| {
         format!(
-            "--vault must be 32 hex characters (16 bytes), got {}",
+            "--vault-id must be 32 hex characters (16 bytes), got {}",
             text.len()
         )
     })
@@ -936,14 +953,14 @@ impl RecoveryRecordOptions {
                     .ok_or_else(|| format!("{flag} needs a value"))
             };
             match flag {
-                "--vault" => vault = Some(value()?),
+                "--vault-id" => vault = Some(value()?),
                 "--key" => key = Some(value()?),
                 "--out" => out = Some(value()?),
                 other => return Err(format!("recovery record does not take {other}")),
             }
         }
         Ok(RecoveryRecordOptions {
-            vault: vault.ok_or("recovery record needs --vault <32 hex characters>")?,
+            vault: vault.ok_or("recovery record needs --vault-id <32 hex characters>")?,
             key,
             out,
         })
@@ -979,7 +996,7 @@ impl RecoveryOpenOptions {
                     .ok_or_else(|| format!("{flag} needs a value"))
             };
             match flag {
-                "--vault" => vault = Some(value()?),
+                "--vault-id" => vault = Some(value()?),
                 "--record" => record = Some(value()?),
                 // `--words -` reads the phrase from stdin: twenty-four words typed as a command
                 // argument are twenty-four words in this machine's process list.
@@ -1001,7 +1018,7 @@ impl RecoveryOpenOptions {
             }
         }
         Ok(RecoveryOpenOptions {
-            vault: vault.ok_or("recovery open needs --vault <32 hex characters>")?,
+            vault: vault.ok_or("recovery open needs --vault-id <32 hex characters>")?,
             record: record.ok_or("recovery open needs --record <file>")?,
             words: words.ok_or("recovery open needs --words <24 words> (or --words -)")?,
             offline,
@@ -1098,7 +1115,7 @@ fn recovery_record(config: &Config, options: &RecoveryRecordOptions) -> Result<E
     println!();
     println!();
     println!(
-        "Restore on a new machine: synkty recovery open --vault {} --record {} --words - --offline",
+        "Restore on a new machine: synkty recovery open --vault-id {} --record {} --words - --offline",
         hex(&vault_id),
         record_path.display()
     );
@@ -1382,6 +1399,8 @@ fn usage() -> String {
         "Global:",
         "  --config <dir>                keep keys and trust files here instead of the default",
         "                                (also --config=<dir>; works before or after the command)",
+        "  --vault <dir>                 the vault directory a vault command works on",
+        "                                (also --vault=<dir>; works before or after the command)",
         "  --version, -V                 print the version of this binary",
         "",
         "Commands:",
@@ -1392,18 +1411,17 @@ fn usage() -> String {
         "  synkty devices                list devices trusted by this one",
         "  synkty devices add <id> <name>  trust a device after comparing fingerprints",
         "  synkty devices revoke <id>    stop trusting a device, and write the signed record",
-        "  synkty vault init <dir>       make <dir> a vault, or report the one already there",
-        "                                (idempotent; refuses a .synkty that is not ours)",
-        "  synkty vault blob put <dir> <file>  store one file's bytes by their BLAKE3 address",
-        "  synkty vault blob get <dir> <hash>  write that object back out, verified, on stdout",
-        "  synkty vault check --vault <hex> --path <path> [--op read]",
+        "  synkty --vault <dir> vault init    make <dir> a vault, or report the one already there",
+        "  synkty --vault <dir> vault blob put <file>  store one file's bytes by their BLAKE3 address",
+        "  synkty --vault <dir> vault blob get <hash>  write that object back out, verified, on stdout",
+        "  synkty vault check --vault-id <hex> --path <path> [--op read]",
         "                                decide whether this device may act on a vault path",
         "  synkty pair offer --listen <addr>  show a six-word code and wait for one other device",
         "  synkty pair join <addr> --code <six words>  join that offer, then confirm the fingerprint",
         "                                both commands take --name <label> and --confirm <fingerprint>",
-        "  synkty recovery record --vault <hex> [--key <file>] [--out <file>]",
+        "  synkty recovery record --vault-id <hex> [--key <file>] [--out <file>]",
         "                                seal the vault key under twenty-four words, shown once",
-        "  synkty recovery open --vault <hex> --record <file> --words <24 words> --offline",
+        "  synkty recovery open --vault-id <hex> --record <file> --words <24 words> --offline",
         "                                get the vault key back on a new machine; refuses live",
         "  synkty grant show <file>      print the rights a grant file carries",
         "  synkty help                   print this list",
@@ -1449,6 +1467,9 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
     let (config, rest) = Config::from_args(args)?;
+    // `--vault <dir>` is the directory; the vault *id* is `--vault-id` on the commands that check
+    // policy. One word for one meaning, so a reader never has to ask which kind of value it holds.
+    let (vault, rest) = take_dir_flag(&rest, "--vault")?;
     let words: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
     match words.as_slice() {
         [] => {
@@ -1603,10 +1624,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             println!("valid        {} .. {}", grant.issued_at, grant.expires_at);
             Ok(ExitCode::SUCCESS)
         }
-        ["vault", "blob", "put", rest @ ..] => vault_blob_put(rest),
-        ["vault", "blob", "get", rest @ ..] => vault_blob_get(rest),
-        ["vault", "init", dir] => vault_init(dir),
-        ["vault", "init", ..] => Err("vault init takes exactly one directory".into()),
+        ["vault", "blob", "put", rest @ ..] => vault_blob_put(vault.as_deref(), rest),
+        ["vault", "blob", "get", rest @ ..] => vault_blob_get(vault.as_deref(), rest),
+        ["vault", "init", rest @ ..] => vault_init(vault.as_deref(), rest),
         ["vault", "check", rest @ ..] => {
             let options = VaultOptions::parse(rest)?;
             vault_check(&config, &options)

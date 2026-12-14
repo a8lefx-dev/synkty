@@ -138,9 +138,9 @@ def scenario_4():
         # Both sides paired with each other in scenario 2 and hold each other's record.
         c, out = run("devices", "--config", config)
         assert "trusted" in out, out
-        c, out = run("vault", "check", "--config", config, "--vault", vault,
+        c, out = run("vault", "check", "--config", config, "--vault-id", vault,
                      "--path", "notes/today.md", "--op", "read")
-        print(f"$ synkty vault check --config {label} --vault {vault} --path notes/today.md --op read\n{out}\n[exit {c}]")
+        print(f"$ synkty vault check --config {label} --vault-id {vault} --path notes/today.md --op read\n{out}\n[exit {c}]")
         assert c != 0, "a paired device must not be able to read"
         assert "ACCESS refused reason=not_a_member" in out, out
     print("\nboth devices are trusted, and neither holds a membership record: refused, not allowed")

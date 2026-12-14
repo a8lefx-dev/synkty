@@ -69,7 +69,7 @@ def main():
     try:
         print("act 1  device A seals a vault key under twenty-four words")
         check("A identity init", run("--config", a, "identity", "init").returncode == 0)
-        seal = run("--config", a, "recovery", "record", "--vault", VAULT)
+        seal = run("--config", a, "recovery", "record", "--vault-id", VAULT)
         check("A record exit 0", seal.returncode == 0, seal.stderr.strip())
         words = words_from(seal.stdout)
         check("24 words printed", len(words.split()) == 24, f"{len(words.split())} words")
@@ -87,7 +87,7 @@ def main():
         check("B identity init", run("--config", b, "identity", "init").returncode == 0)
         opened = run(
             "--config", b, "recovery", "open",
-            "--vault", VAULT, "--record", record, "--words", words, "--offline",
+            "--vault-id", VAULT, "--record", record, "--words", words, "--offline",
             "--out", os.path.join(b, "recovered.key"),
         )
         check("B open exit 0", opened.returncode == 0, opened.stderr.strip())
@@ -99,7 +99,7 @@ def main():
 
         print("act 3  but the recovered key is not an authority")
         refused = run(
-            "--config", b, "vault", "check", "--vault", VAULT, "--path", "notes/a.md", "--op", "read"
+            "--config", b, "vault", "check", "--vault-id", VAULT, "--path", "notes/a.md", "--op", "read"
         )
         check("vault check exits 1", refused.returncode == 1)
         check("reason=not_a_member", "reason=not_a_member" in refused.stdout, refused.stdout.strip())
@@ -108,7 +108,7 @@ def main():
         out4 = os.path.join(b, "no-flag.key")
         r4 = run(
             "--config", b, "recovery", "open",
-            "--vault", VAULT, "--record", record, "--words", words, "--out", out4,
+            "--vault-id", VAULT, "--record", record, "--words", words, "--out", out4,
         )
         check("exit 1", r4.returncode == 1)
         check("reason=needs_offline_flag", "reason=needs_offline_flag" in r4.stdout, r4.stdout.strip())
@@ -120,7 +120,7 @@ def main():
         out5 = os.path.join(b, "locked.key")
         r5 = run(
             "--config", b, "recovery", "open",
-            "--vault", VAULT, "--record", record, "--words", words, "--offline", "--out", out5,
+            "--vault-id", VAULT, "--record", record, "--words", words, "--offline", "--out", out5,
         )
         check("exit 1", r5.returncode == 1)
         check("reason=daemon_running", "reason=daemon_running" in r5.stdout, r5.stdout.strip())
@@ -133,7 +133,7 @@ def main():
         out6 = os.path.join(b, "wrong.key")
         r6 = run(
             "--config", b, "recovery", "open",
-            "--vault", VAULT, "--record", record, "--words", " ".join(wrong), "--offline",
+            "--vault-id", VAULT, "--record", record, "--words", " ".join(wrong), "--offline",
             "--out", out6,
         )
         check("exit 1", r6.returncode == 1)
@@ -142,7 +142,7 @@ def main():
 
         print("act 7  a real phrase for the wrong record refuses as material")
         # A second record on A with fresh words: valid phrase, wrong record.
-        other = run("--config", a, "recovery", "record", "--vault", VAULT, "--out", os.path.join(a, "second.rec"))
+        other = run("--config", a, "recovery", "record", "--vault-id", VAULT, "--out", os.path.join(a, "second.rec"))
         # Assert the exit code, not just the parse: a silent failure here once looked exactly like
         # a phrase that came out empty, and the drill reported the wrong refusal because of it.
         check("second record exit 0", other.returncode == 0, other.stderr.strip())
@@ -151,7 +151,7 @@ def main():
         out7 = os.path.join(b, "mismatch.key")
         r7 = run(
             "--config", b, "recovery", "open",
-            "--vault", VAULT, "--record", record, "--words", other_words, "--offline",
+            "--vault-id", VAULT, "--record", record, "--words", other_words, "--offline",
             "--out", out7,
         )
         check("exit 1", r7.returncode == 1)

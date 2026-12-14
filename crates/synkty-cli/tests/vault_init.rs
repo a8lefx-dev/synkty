@@ -57,7 +57,7 @@ fn init_is_idempotent_and_reports_which_run_created_the_store() {
     let vault = base.join("v");
     let dir = vault.to_str().unwrap();
 
-    let first = synkty(&base, &["vault", "init", dir]);
+    let first = synkty(&base, &["--vault", dir, "vault", "init"]);
     assert!(first.ok, "first init failed: {}", first.stderr);
     assert_eq!(field(&first.stdout, "created"), "yes");
     assert_eq!(field(&first.stdout, "schema"), "1");
@@ -78,7 +78,7 @@ fn init_is_idempotent_and_reports_which_run_created_the_store() {
         "the store is private"
     );
 
-    let second = synkty(&base, &["vault", "init", dir]);
+    let second = synkty(&base, &["--vault", dir, "vault", "init"]);
     assert!(second.ok, "second init failed: {}", second.stderr);
     assert_eq!(field(&second.stdout, "created"), "no");
     assert_eq!(field(&second.stdout, "store"), format!("{}/.synkty", dir));
@@ -96,7 +96,10 @@ fn a_folder_that_already_holds_notes_keeps_them() {
     fs::create_dir_all(vault.join("inbox")).expect("notes dir");
     fs::write(vault.join("inbox/first.md"), b"# First note\n").expect("note");
 
-    let run = synkty(&base, &["vault", "init", vault.to_str().unwrap()]);
+    let run = synkty(
+        &base,
+        &["--vault", vault.to_str().unwrap(), "vault", "init"],
+    );
     assert!(run.ok, "init failed: {}", run.stderr);
     assert_eq!(
         fs::read(vault.join("inbox/first.md")).unwrap(),
@@ -113,7 +116,10 @@ fn a_synkty_directory_that_is_not_ours_is_refused_by_name() {
     fs::create_dir_all(&store).expect("foreign store");
     fs::write(store.join("someone-elses.txt"), b"keep me").expect("foreign file");
 
-    let run = synkty(&base, &["vault", "init", vault.to_str().unwrap()]);
+    let run = synkty(
+        &base,
+        &["--vault", vault.to_str().unwrap(), "vault", "init"],
+    );
     assert!(!run.ok, "init adopted a foreign .synkty:\n{}", run.stdout);
     assert!(
         run.stderr.contains("refusing to adopt"),
@@ -136,10 +142,10 @@ fn a_newer_schema_is_refused_rather_than_guessed_at() {
     let base = scratch("schema");
     let vault = base.join("v");
     let dir = vault.to_str().unwrap();
-    assert!(synkty(&base, &["vault", "init", dir]).ok);
+    assert!(synkty(&base, &["--vault", dir, "vault", "init"]).ok);
     fs::write(vault.join(".synkty/schema"), "synkty-vault\t2\n").expect("bump schema");
 
-    let run = synkty(&base, &["vault", "init", dir]);
+    let run = synkty(&base, &["--vault", dir, "vault", "init"]);
     assert!(!run.ok, "a newer schema was accepted:\n{}", run.stdout);
     assert!(run.stderr.contains("schema 1"), "{}", run.stderr);
     assert!(
